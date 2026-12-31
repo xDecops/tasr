@@ -80,14 +80,9 @@ for cmd in gcc curl git ffmpeg jq pw-record wtype python3 wl-copy pw-play; do
 done
 ((${#missing[@]} == 0)) || die "missing dependencies: ${missing[*]}  (omarchy pkg add ${missing[*]})"
 
-# 2. rust toolchain (user-space rustup, no sudo) -----------------------------
+# 2. rust toolchain (trusted package manager — no download-and-execute) -----
 if ! command -v cargo >/dev/null 2>&1 && [[ ! -x "$HOME/.cargo/bin/cargo" ]]; then
-  say "installing Rust toolchain (rustup, user-space)"
-  # Security baseline: never pipe the network to a shell — download, then run.
-  mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
-  RUSTUP_INIT="${XDG_CACHE_HOME:-$HOME/.cache}/rustup-init.sh"
-  curl --proto '=https' --tlsv1.2 -fsSL -o "$RUSTUP_INIT" https://sh.rustup.rs
-  sh "$RUSTUP_INIT" -y --profile minimal
+  die "Rust toolchain missing — install it with your package manager first, e.g.: omarchy pkg add rust   (any cargo/rustc works, rustup too if you set it up yourself)"
 fi
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null 2>&1 || die "cargo not on PATH after install"
@@ -95,25 +90,41 @@ command -v cargo >/dev/null 2>&1 || die "cargo not on PATH after install"
 # 3. engine source (sparse: only src/include/root files — ~MB, not GB; the
 #    upstream repo checks 1.3 GB of model files into git, but models come
 #    from HuggingFace below, so a full clone is pure waste) -----------------
-# Pinned upstream commit — marketplace security baseline forbids unpinned
-# remote git, and it makes installs reproducible (report F15). To update the
-# engine: bump this SHA, then ./install.sh --rebuild.
+# Pinned upstream commit — security baseline: the full 40-character SHA is
+# required BEFORE anything is fetched, the tree is checked out DETACHED, and
+# HEAD is asserted before cargo ever runs. To update the engine: bump this
+# SHA, then ./install.sh --rebuild.
 TINYASR_SHA="c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
+[[ "$TINYASR_SHA" =~ ^[0-9a-f]{40}$ ]] \
+  || die "TINYASR_SHA must be the full 40-character commit SHA"
+
+fetch_pinned() { # fetch ONLY the pinned commit into an existing git dir
+  git -C "$1" fetch -q --filter=blob:none --depth 1 origin "$TINYASR_SHA" \
+    || die "cannot fetch pinned engine commit $TINYASR_SHA (network? upstream rewrote history? bump TINYASR_SHA)"
+  git -C "$1" checkout -q --detach FETCH_HEAD \
+    || die "cannot check out pinned engine commit $TINYASR_SHA"
+}
 
 if [[ ! -f "$VENDOR/Cargo.toml" ]]; then
   rm -rf "$VENDOR"   # interrupted clone or broken tree (F22)
-  say "fetching tinyasr source @ ${TINYASR_SHA:0:7} (sparse checkout, a few MB)"
-  git clone --filter=blob:none --sparse https://github.com/dkaraush/tinyasr "$VENDOR"
-  git -C "$VENDOR" sparse-checkout set src include
+  say "fetching tinyasr source @ ${TINYASR_SHA:0:7} (exact commit, sparse, few MB)"
+  mkdir -p "$VENDOR"
+  git -C "$VENDOR" init -q
+  git -C "$VENDOR" remote add origin https://github.com/dkaraush/tinyasr
+  fetch_pinned "$VENDOR"
+  git -C "$VENDOR" sparse-checkout set --cone src include
 fi
-# Enforce the pin on every run (covers pre-pin installs too)
+
+# Enforce the pin on every run (covers pre-pin installs too), detached
 if [[ -f "$VENDOR/Cargo.toml" && -d "$VENDOR/.git" ]]; then
   current_sha="$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null || true)"
   if [[ -n "$current_sha" && "$current_sha" != "$TINYASR_SHA" ]]; then
-    say "pinning engine to ${TINYASR_SHA:0:7}"
-    git -C "$VENDOR" checkout -q "$TINYASR_SHA" 2>/dev/null \
-      || die "cannot check out pinned engine $TINYASR_SHA — upstream may have rewritten history; bump TINYASR_SHA in install.sh"
+    say "pinning engine to ${TINYASR_SHA:0:7} (detached)"
+    fetch_pinned "$VENDOR"
   fi
+  verified="$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null || true)"
+  [[ "$verified" == "$TINYASR_SHA" ]] \
+    || die "engine HEAD ($verified) is not the pinned commit ($TINYASR_SHA) — refusing to build"
 fi
 
 # 4. build static library ----------------------------------------------------

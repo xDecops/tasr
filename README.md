@@ -39,13 +39,15 @@ The engine is **pinned** to a reviewed upstream commit (`TINYASR_SHA` in
 `install.sh`) — bump it there to track TinyASR releases.
 
 Requirements: `gcc`, `curl`, `git`, `ffmpeg`, `jq`, `pw-record` (PipeWire),
-`wtype`, `python3`, `wl-copy`, `pw-play`. Rust is installed automatically via
-user-space `rustup` if missing — no sudo needed.
+`wtype`, `python3`, `wl-copy`, `pw-play`, and a Rust toolchain — install it
+with your package manager first (e.g. `omarchy pkg add rust`; an existing
+rustup toolchain works too).
 
-Sizes on a fresh machine: engine source is a **sparse checkout of a few MB**
-(upstream keeps its 1.3 GB of model files out of it), models ≈ 100 MB
-downloaded from HuggingFace, and ≈ 600 MB one-time for the Rust toolchain
-if absent.
+Sizes on a fresh machine: engine source is fetched as **one pinned commit,
+sparse — a few MB** (upstream keeps its 1.3 GB of model files out of it; the
+full commit SHA in `install.sh` is validated *before* fetching and the tree is
+checked out detached before anything builds), models ≈ 100 MB downloaded from
+HuggingFace.
 
 ## Use
 
