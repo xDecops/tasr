@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh — build and install TinyASR dictation for Omarchy.
 #
-#   ./install.sh                    install/update with languages from config (default: en,sk)
+#   ./install.sh                    install/update with languages from config (default: en)
 #   ./install.sh --langs de,en      install/update with specific languages
 #   ./install.sh --key "ALT + X"    choose the dictation keybind
 #   ./install.sh --no-keybind       don't touch ~/.config/hypr/bindings.lua
@@ -161,7 +161,7 @@ fi
 if [[ -z "$LANGS" ]]; then
   LANGS="$(sed -n 's/^packs[[:space:]]*=[[:space:]]*//p' "$CFG" | sed 's/#.*//' \
     | tr -d '[]\"'"'"' ' || true)"
-  LANGS="${LANGS:-en,sk}"
+  LANGS="${LANGS:-en}"
 fi
 
 # 9. models: download + decompress -------------------------------------------

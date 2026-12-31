@@ -10,7 +10,7 @@
  *   usage: tinyasr-transcribe --serve [options]
  *     --serve          keep models resident; answer requests on a unix socket
  *     --socket PATH    socket path (default: <models>/../serve.sock)
- *     --preload CODES  comma-separated languages to warm at startup (e.g. en,sk)
+ *     --preload CODES  comma-separated languages to warm at startup (e.g. en,de)
  *
  * stdout (one-shot): {"text":"...","lang":"sk","confidence":0.97,"seconds":2.4,"rtf":0.01}
  * serve protocol: one JSON line in —
@@ -843,7 +843,7 @@ static void usage(void) {
           "usage: tinyasr-transcribe [--lang auto|CODE] [--models DIR] [--threads N]\n"
           "                          [--bias \"words, to, prefer\"] [--bias-score N]\n"
           "                          [--fast] [--segments] <file.wav>\n"
-          "       tinyasr-transcribe --serve [--socket PATH] [--preload en,sk] [--threads N]\n");
+          "       tinyasr-transcribe --serve [--socket PATH] [--preload en,de] [--threads N]\n");
 }
 
 static void default_models(char *def, size_t deflen) {

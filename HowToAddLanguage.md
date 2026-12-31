@@ -40,7 +40,7 @@ gunzip -kc ~/.local/share/tinyasr/models/fr-de.tzf.gz \
   > ~/.local/share/tinyasr/models/fr-de.tzf
 
 # 3. tell the config it exists (add the code to the packs list)
-$EDITOR ~/.config/tinyasr/config.toml     # packs = ["en", "sk", "de"]
+$EDITOR ~/.config/tinyasr/config.toml     # packs = ["en", "de"]
 ```
 
 If you use a fixed `language = "de"`, you are done. With

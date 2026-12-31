@@ -2,12 +2,12 @@
 # Copied to ~/.config/tinyasr/config.toml on install (edit there, not here).
 
 # Language for transcription: "auto" detects per recording via tinylid,
-# or a fixed code like "en", "sk". Must belong to an installed pack.
+# or a fixed code like "en". Must belong to an installed pack.
 language = "auto"
 
 # Installed language packs (each ~30-38 MB). Used to resolve "auto" results.
 # Add more with: ./install.sh --langs <codes>   (see HowToAddLanguage.md)
-packs = ["en", "sk"]
+packs = ["en"]
 
 # Microphone: PulseWire device name from `pw-dump | jq ...`, "" = system default
 mic = ""

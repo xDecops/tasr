@@ -28,7 +28,7 @@ bash ~/.config/omarchy/plugins/tasr.panel/install.sh
 
 ```bash
 git clone https://github.com/xDecops/tasr && cd tasr
-./install.sh                     # languages from config (default: en, sk)
+./install.sh                     # languages from config (default: en)
 ./install.sh --langs de,en       # choose languages
 ./install.sh --no-keybind        # don't add the keybinding
 ```
@@ -126,7 +126,7 @@ Edit `~/.config/tinyasr/config.toml`:
 
 ```toml
 language = "auto"      # auto | en | sk | ... (must be in an installed pack)
-packs = ["en", "sk"]   # installed packs
+packs = ["en"]        # installed packs
 mic = ""               # PulseWire device name, "" = system default
 paste = true           # false = clipboard only
 threads = 4            # worker threads (0 = single thread, 4 = good default)
