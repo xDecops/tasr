@@ -1,4 +1,4 @@
-# TinyASR dictation configuration
+# TASR dictation configuration (offline STT powered by TinyASR)
 # Copied to ~/.config/tinyasr/config.toml on install (edit there, not here).
 
 # Language for transcription: "auto" detects per recording via tinylid,

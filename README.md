@@ -1,5 +1,7 @@
 # TASR
 
+![TASR — offline voice dictation for Omarchy, powered by TinyASR](preview.jpg)
+
 **Offline voice dictation for [Omarchy](https://omarchy.org)** — this
 repository is the complete project *and* the `tasr.panel` bar plugin,
 powered by [TinyASR](https://github.com/dkaraush/tinyasr) (Telegram,
@@ -112,7 +114,7 @@ Files it manages:
 |------|------|
 | `~/.local/bin/tinyasr-transcribe` | engine CLI (C) |
 | `~/.local/bin/tinyasr-dictate` | dictation flow (bash) |
-| `~/.local/bin/omarchy-dictation-tinyasr` | Omarchy dictation adapter |
+| `~/.local/bin/omarchy-dictation-tasr` | Omarchy dictation adapter |
 | `~/.local/share/tinyasr/models/` | language packs + VAD + lid |
 | `~/.config/tinyasr/config.toml` | configuration |
 | `~/.local/share/tinyasr/history.log` | transcript history (`ts<TAB>lang<TAB>text`) |
@@ -187,7 +189,7 @@ alone, so both tools coexist:
 **Making TinyASR the default** — any of:
 
 1. the **"Make TinyASR default"** button in the bar popup, or
-2. `omarchy default dictation tinyasr` (CLI), or
+2. `omarchy default dictation tasr` (CLI), or
 3. **Setup ▸ Defaults ▸ Dictation ▸ TinyASR** (menu, installed with the repo)
 
 What happens on the switch (all automatic):
@@ -214,7 +216,7 @@ languages, so there is a full language → pack table, three ways to install
 ## Uninstall
 
 ```bash
-omarchy-remove-dictation-tinyasr
+omarchy-remove-dictation-tasr
 ```
 
 Removes: the CLI binaries, the `tinyasr` gate symlink, the adapter +

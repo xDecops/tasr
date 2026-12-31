@@ -9,9 +9,13 @@ data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 
 echo "Removing TinyASR dictation..."
 
-if command -v omarchy-dictation-tinyasr >/dev/null 2>&1; then
-  omarchy-dictation-tinyasr stop >/dev/null 2>&1 || true
-fi
+# stop via whichever adapter name is present (legacy installs used *-tinyasr)
+for a in omarchy-dictation-tasr omarchy-dictation-tinyasr; do
+  if command -v "$a" >/dev/null 2>&1; then
+    "$a" stop >/dev/null 2>&1 || true
+    break
+  fi
+done
 if command -v tinyasr-dictate >/dev/null 2>&1; then
   tinyasr-dictate daemon-stop >/dev/null 2>&1 || true
 fi
@@ -20,17 +24,21 @@ fi
 # Setup > Defaults > Dictation afterwards (Omarchy hides stock dictation keys
 # while no backend is selected).
 backend_config="$config_home/omarchy/defaults/dictation"
-if [[ -f $backend_config && $(< "$backend_config") == "tinyasr" ]]; then
-  rm "$backend_config"
+if [[ -f $backend_config ]]; then
+  case "$(< "$backend_config")" in
+    tasr|tinyasr) rm "$backend_config" ;;   # tinyasr = pre-rename backend value
+  esac
 fi
 
 # Installed pieces. Models, config, vocabulary and history are kept,
 # mirroring how superwhisper's remover treats user data.
 for f in tinyasr tasr tinyasr-transcribe tinyasr-dictate \
+         omarchy-dictation-tasr omarchy-install-dictation-tasr \
          omarchy-dictation-tinyasr omarchy-install-dictation-tinyasr; do
   rm -f "$HOME/.local/bin/$f"
 done
-rm -f "$HOME/.local/bin/omarchy-remove-dictation-tinyasr"  # ourselves, last
+rm -f "$HOME/.local/bin/omarchy-remove-dictation-tasr" \
+      "$HOME/.local/bin/omarchy-remove-dictation-tinyasr"  # ourselves, last
 
 # Our personal keybind block: the comment lines and any o.bind line that
 # carries our description — independent addresses, so a --key we no longer
@@ -63,10 +71,11 @@ if [[ -f $shell_json ]] && grep -q '"tasr.panel"' "$shell_json"; then
 fi
 rm -rf "$config_home/omarchy/plugins/tasr.panel"
 
-# Our menu rows (Setup/Remove entries), if install.sh added them
+# Our menu rows (Setup/Remove entries), current and pre-rename names
 menu="$config_home/omarchy/extensions/omarchy-menu.jsonc"
-if [[ -f $menu ]] && grep -q 'dictation.tinyasr' "$menu"; then
-  sed -i '/"setup\.default\.dictation\.tinyasr"/d; /"remove\.dictation\.tinyasr"/d' "$menu"
+if [[ -f $menu ]] && grep -q 'dictation\.tasr\|dictation\.tinyasr' "$menu"; then
+  sed -i -e '/"setup\.default\.dictation\.tasr"/d' -e '/"remove\.dictation\.tasr"/d' \
+         -e '/"setup\.default\.dictation\.tinyasr"/d' -e '/"remove\.dictation\.tinyasr"/d' "$menu"
 fi
 
 omarchy-restart-hyprctl 2>/dev/null || hyprctl reload 2>/dev/null || true

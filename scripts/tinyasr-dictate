@@ -40,7 +40,7 @@ cfg() { # cfg <key> <default>
 
 notify() {
   command -v omarchy-notification-send >/dev/null 2>&1 \
-    && omarchy-notification-send "TinyASR" "$1" >/dev/null 2>&1 || true
+    && omarchy-notification-send "TASR" "$1" >/dev/null 2>&1 || true
 }
 
 notify_setting() { # honor notify=false for result errors (success path already does)
@@ -148,7 +148,7 @@ start() {
     notify "Missing config: $CFG"; cue err; exit 1
   fi
   if [[ ! -f "$MODELS/.ready" ]]; then
-    notify "TinyASR models missing — run install.sh first"; cue err; exit 1
+    notify "TASR models missing — run install.sh first"; cue err; exit 1
   fi
   local mic; mic="$(cfg mic "")"
   local args=(--rate=16000 --channels=1 --format=s16 --container=wav)
@@ -402,8 +402,8 @@ case "${1:-toggle}" in
     failed=()
     if [[ "$cur" != "tinyasr" ]]; then
       if command -v omarchy-dictation-use >/dev/null 2>&1 \
-         && out="$(omarchy-dictation-use tinyasr 2>&1)"; then
-        actions+=("backend→tinyasr")
+         && out="$(omarchy-dictation-use tasr 2>&1)"; then
+        actions+=("backend→tasr")
         omarchy-restart-hyprctl >/dev/null 2>&1 || hyprctl reload >/dev/null 2>&1 || true
       else
         failed+=("backend: ${out:-omarchy-dictation-use missing}")
@@ -425,9 +425,9 @@ case "${1:-toggle}" in
     write_state "$(recording && echo recording || echo idle)" || true
     if [[ ${#failed[@]} -eq 0 ]]; then
       if [[ $(json_array "${actions[@]}") == "[]" ]]; then
-        notify_setting "TinyASR is already the default backend"
+        notify_setting "TASR is already the default backend"
       else
-        notify_setting "TinyASR is the default dictation backend. Superwhisper off — restore: systemctl --user start superwhisper.service"
+        notify_setting "TASR is the default dictation backend. Superwhisper off — restore: systemctl --user start superwhisper.service"
       fi
       jq -cn --arg was "${cur:-none}" --argjson a "$(json_array "${actions[@]}")" \
         '{ok: true, was: $was, actions: $a}'

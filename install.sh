@@ -132,19 +132,23 @@ chmod +x "$BIN_DIR/tinyasr-transcribe"
 # 6. scripts + Omarchy integration -------------------------------------------
 say "installing scripts to $BIN_DIR"
 install -m755 "$REPO_DIR/scripts/tinyasr-dictate" "$BIN_DIR/tinyasr-dictate"
-for f in omarchy-dictation-tinyasr omarchy-install-dictation-tinyasr omarchy-remove-dictation-tinyasr; do
+for f in omarchy-dictation-tasr omarchy-install-dictation-tasr omarchy-remove-dictation-tasr; do
   if [[ -f "$REPO_DIR/scripts/$f" ]]; then
     install -m755 "$REPO_DIR/scripts/$f" "$BIN_DIR/$f"
   fi
 done
-# `tinyasr` doubles as the gate command Omarchy's dictation keybinds check for
-# (o.cmd_missing("tinyasr")); `tasr` is the short name to type: tasr file.wav
-ln -sf tinyasr-transcribe "$BIN_DIR/tinyasr"
+# pre-rename leftovers (the backend used to be called tinyasr)
+rm -f "$BIN_DIR/omarchy-dictation-tinyasr" "$BIN_DIR/omarchy-install-dictation-tinyasr" \
+      "$BIN_DIR/omarchy-remove-dictation-tinyasr"
+# The backend is called `tasr`: Omarchy's gate check o.cmd_missing("tasr") is
+# satisfied by the `tasr` command itself (also your short transcribe alias);
+# `tinyasr` stays as a compatibility alias.
 ln -sf tinyasr-transcribe "$BIN_DIR/tasr"
+ln -sf tinyasr-transcribe "$BIN_DIR/tinyasr"
 
 # 7. config ------------------------------------------------------------------
 mkdir -p "$CFG_DIR"
-printf '%s\n' "$REPO_DIR" > "$CFG_DIR/install-path"   # how omarchy-install-dictation-tinyasr finds us
+printf '%s\n' "$REPO_DIR" > "$CFG_DIR/install-path"   # how omarchy-install-dictation-tasr finds us
 if [[ ! -f "$CFG" ]]; then
   say "writing default config to $CFG"
   cp "$REPO_DIR/config/config.toml" "$CFG"
@@ -224,7 +228,7 @@ if [[ "$WANT_KEYBIND" == true ]]; then
     say "adding keybind: $KEYBIND"
     cat >> "$BINDINGS" <<EOF
 
--- TinyASR local dictation (offline STT, installed by omarchy-tinyasr)
+-- TinyASR local dictation (offline STT, installed by tasr)
 o.bind("$KEYBIND", "TinyASR dictation", "tinyasr-dictate toggle")
 EOF
   fi
@@ -252,7 +256,7 @@ fi
 
 # 12. Setup/Remove menu rows (user-level menu extension, hot-reloads) --------
 MENU="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jsonc"
-say "installing menu rows (Setup ▸ Defaults ▸ TinyASR, Remove ▸ Dictation ▸ TinyASR)"
+say "installing menu rows (Setup ▸ Defaults ▸ TASR, Remove ▸ Dictation ▸ TASR)"
 python3 - "$MENU" <<'PYEOF'
 import sys, os, re
 path = sys.argv[1]
@@ -260,7 +264,16 @@ os.makedirs(os.path.dirname(path), exist_ok=True)
 if not os.path.exists(path) or not os.path.getsize(path):
     open(path, "w", encoding="utf-8").write("{\n}\n")
 src = open(path, encoding="utf-8").read()
-if "setup.default.dictation.tinyasr" in src:
+# drop rows from the pre-rename backend (backend was called tinyasr)
+lines = src.splitlines(keepends=True)
+kept = [l for l in lines
+        if '"setup.default.dictation.tinyasr"' not in l
+        and '"remove.dictation.tinyasr"' not in l]
+purged = len(kept) != len(lines)
+src = "".join(kept)
+if "setup.default.dictation.tasr" in src:
+    if purged:
+        open(path, "w", encoding="utf-8").write(src)
     sys.exit(0)
 icon = "\uf36c"  # fallback: md-microphone
 try:
@@ -271,12 +284,12 @@ try:
 except OSError:
     pass
 entries = (
-    '  "setup.default.dictation.tinyasr": {"icon":"%s","label":"TinyASR",'
-    '"checked":"[[ \\"$(omarchy-default-dictation)\\" == \\"tinyasr\\" ]]",'
-    '"action":"omarchy-default-dictation tinyasr"},\n'
-    '  "remove.dictation.tinyasr": {"icon":"%s","label":"TinyASR",'
-    '"when":"[[ -x $HOME/.local/bin/omarchy-remove-dictation-tinyasr ]]",'
-    '"action":"omarchy-launch-floating-terminal-with-presentation omarchy-remove-dictation-tinyasr"}\n'
+    '  "setup.default.dictation.tasr": {"icon":"%s","label":"TASR",'
+    '"checked":"[[ \\"$(omarchy-default-dictation)\\" == \\"tasr\\" ]]",'
+    '"action":"omarchy-default-dictation tasr"},\n'
+    '  "remove.dictation.tasr": {"icon":"%s","label":"TASR",'
+    '"when":"[[ -x $HOME/.local/bin/omarchy-remove-dictation-tasr ]]",'
+    '"action":"omarchy-launch-floating-terminal-with-presentation omarchy-remove-dictation-tasr"}\n'
 ) % (icon, icon)
 lines = src.splitlines(keepends=True)
 inserted = False

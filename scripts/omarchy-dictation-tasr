@@ -5,5 +5,5 @@
 
 case "${1:-}" in
   start|stop|toggle) exec tinyasr-dictate "$1" ;;
-  *) echo "Usage: omarchy dictation tinyasr <start|stop|toggle>" >&2; exit 1 ;;
+  *) echo "Usage: omarchy dictation tasr <start|stop|toggle>" >&2; exit 1 ;;
 esac

@@ -83,15 +83,17 @@ fi
 
 echo "== F7: menu rows on a fresh home =="
 if [[ -f "$XDG_CONFIG_HOME/omarchy/extensions/omarchy-menu.jsonc" ]]; then
-  grep -q '"setup.default.dictation.tinyasr"' "$XDG_CONFIG_HOME/omarchy/extensions/omarchy-menu.jsonc" \
+  grep -q '"setup.default.dictation.tasr"' "$XDG_CONFIG_HOME/omarchy/extensions/omarchy-menu.jsonc" \
     && ok "F7: setup row present" || bad "F7: setup row missing"
+  grep -q '"setup.default.dictation.tinyasr"' "$XDG_CONFIG_HOME/omarchy/extensions/omarchy-menu.jsonc" \
+    && bad "F7: legacy pre-rename row not purged" || ok "F7: legacy rows purged"
   sed '/^\s*\/\//d' "$XDG_CONFIG_HOME/omarchy/extensions/omarchy-menu.jsonc" | jq . >/dev/null 2>&1 \
     && ok "F7: menu jsonc still valid JSON" || bad "F7: menu file invalid"
 else bad "F7: menu file never created"; fi
 
 echo "== F3: remover spares unrelated user binds =="
 echo 'o.bind("SUPER + Q", "User thing", "echo hi")' >> "$XDG_CONFIG_HOME/hypr/bindings.lua"
-if bash "$R/scripts/omarchy-remove-dictation-tinyasr" >"$T/rm.log" 2>&1; then
+if bash "$R/scripts/omarchy-remove-dictation-tasr" >"$T/rm.log" 2>&1; then
   ok "remover exit 0"
 else bad "remover failed"; tail -3 "$T/rm.log"; fi
 grep -q 'o.bind("SUPER + Q"' "$XDG_CONFIG_HOME/hypr/bindings.lua" \

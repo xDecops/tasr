@@ -1,7 +1,7 @@
 {
-  "tooltip.idle": "TinyASR — idle. Click for details, right-click to dictate",
-  "tooltip.recording": "TinyASR — recording. Right-click to finish",
-  "popup.title": "TinyASR dictation",
+  "tooltip.idle": "TASR — idle. Click for details, right-click to dictate",
+  "tooltip.recording": "TASR — recording. Right-click to finish",
+  "popup.title": "TASR dictation",
   "popup.idle": "Idle",
   "popup.recording": "Recording",
   "popup.daemonUp": "models warm",
@@ -20,6 +20,6 @@
   "popup.history": "RECENT",
   "popup.config": "Config",
   "popup.vocabulary": "Vocabulary",
-  "popup.makeDefault": "Make TinyASR default",
-  "popup.makeDefaultTip": "Move Alt+Space and Right Alt to TinyASR and turn Superwhisper off"
+  "popup.makeDefault": "Make TASR default",
+  "popup.makeDefaultTip": "Move Alt+Space and Right Alt to TASR and turn Superwhisper off"
 }
