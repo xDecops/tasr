@@ -168,7 +168,11 @@ if [[ ! -f "$CFG_DIR/vocab.txt" && -f "$REPO_DIR/config/vocab.txt" ]]; then
   cp "$REPO_DIR/config/vocab.txt" "$CFG_DIR/vocab.txt"
 fi
 
-# 8. language resolution: --langs > config packs > default -------------------
+# 8. language resolution ------------------------------------------------------
+# --langs ADDS to what config.toml already lists (union — an installed `en`
+# never silently disappears because you ran --langs de; R2-C). Without
+# --langs, the config list alone is used. Unknown codes in --langs abort;
+# unknown codes already sitting in config are skipped with a note.
 if [[ -z "$LANGS" ]]; then
   LANGS="$(sed -n 's/^packs[[:space:]]*=[[:space:]]*//p' "$CFG" | sed 's/#.*//' \
     | tr -d '[]\"'"'"' ' || true)"
@@ -180,13 +184,38 @@ mkdir -p "$MODELS"
 declare -A NEED=()
 declare -A SEEN=()
 CODES=()
+
+add_code() { # add_code <requested|config> <code>
+  local src="$1" code="$2" stem
+  if stem="$(pack_for "$code")"; then
+    NEED["$stem"]=1
+    if [[ -z "${SEEN[$code]+x}" ]]; then SEEN[$code]=1; CODES+=("$code"); fi
+  elif [[ "$src" == requested ]]; then
+    die "unknown language '$code' (see HowToAddLanguage.md)"
+  else
+    say "note: ignoring unknown language '$code' found in the existing config"
+  fi
+}
+
+# union base: whatever config.toml already has (even when --langs is given)
+if [[ -f "$CFG" ]]; then
+  cfg_codes="$(sed -n 's/^packs[[:space:]]*=[[:space:]]*//p' "$CFG" | sed 's/#.*//' \
+    | tr -d '[]\"'"'"' ' || true)"
+  if [[ -n "$cfg_codes" ]]; then
+    IFS=',' read -ra _cc <<<"$cfg_codes"
+    for c in "${_cc[@]}"; do
+      c="${c// /}"
+      [[ -z "$c" ]] && continue
+      add_code config "$c"
+    done
+  fi
+fi
+
 IFS=',' read -ra _langs <<<"$LANGS"
 for lang in "${_langs[@]}"; do
   lang="${lang// /}"
   [[ -z "$lang" ]] && continue
-  stem="$(pack_for "$lang")" || die "unknown language '$lang' (see HowToAddLanguage.md)"
-  NEED["$stem"]=1
-  if [[ -z "${SEEN[$lang]+x}" ]]; then SEEN[$lang]=1; CODES+=("$lang"); fi
+  add_code requested "$lang"
 done
 ((${#NEED[@]} > 0)) || die "no languages resolved from: $LANGS"
 
@@ -250,6 +279,26 @@ fi
 # Marketplace layout: the repository ROOT is the plugin (manifest.json lives
 # here) — deploy copies just the plugin files; if this repo already IS the
 # plugin directory (installed via `omarchy plugin add`), it is in place.
+# Also drop the pre-marketplace plugin id, if an old install left one (R2-B).
+LEGACY_DST="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/dpad.tinyasr"
+if [[ -d "$LEGACY_DST" ]]; then
+  say "removing legacy plugin id (dpad.tinyasr)"
+  if command -v omarchy >/dev/null 2>&1; then
+    omarchy plugin disable dpad.tinyasr >/dev/null 2>&1 || true   # live-shell IPC; stubbed in tests
+  fi
+  rm -rf "$LEGACY_DST"
+  _sj="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/shell.json"
+  if [[ -f "$_sj" ]] && grep -q '"dpad.tinyasr"' "$_sj"; then
+    _tmp="$_sj.tmp.$$"
+    if jq '.bar |= walk(if type == "array"
+          then map(select(.id? != "dpad.tinyasr")) else . end)' "$_sj" > "$_tmp" 2>/dev/null; then
+      chmod --reference="$_sj" "$_tmp" 2>/dev/null || true
+      mv "$_tmp" "$_sj"
+    else
+      rm -f "$_tmp"
+    fi
+  fi
+fi
 PLUGIN_DST="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/tasr.panel"
 if [[ -f "$REPO_DIR/manifest.json" ]]; then
   say "deploying bar plugin (tasr.panel)"

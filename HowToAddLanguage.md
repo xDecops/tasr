@@ -21,7 +21,9 @@ and update `~/.config/tinyasr/config.toml`. No special tooling required.
 ## Way 2 — the installer
 
 ```bash
-./install.sh --langs de,en        # downloads the needed packs, updates config
+./install.sh --langs de,en        # downloads the needed packs and ADDS them
+                                  # to your packs list (existing languages are
+                                  # kept — to remove one, edit packs in config.toml)
 ./install.sh --langs sk,cs,pl     # more languages at once
 ```
 

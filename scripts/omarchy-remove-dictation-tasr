@@ -51,25 +51,27 @@ if [[ -f $bindings ]]; then
     "$bindings"
 fi
 
-# Bar widget: disable the plugin properly, drop our placement from shell.json
-# (hot-reloads the shell), then remove the plugin folder.
+# Bar widget: disable the plugin properly (and the pre-rename id), drop both
+# placements from shell.json (hot-reloads the shell), remove both folders.
 if command -v omarchy >/dev/null 2>&1; then
   omarchy plugin disable tasr.panel >/dev/null 2>&1 || true
+  omarchy plugin disable dpad.tinyasr >/dev/null 2>&1 || true   # pre-marketplace id
 fi
 shell_json="$config_home/omarchy/shell.json"
-if [[ -f $shell_json ]] && grep -q '"tasr.panel"' "$shell_json"; then
+if [[ -f $shell_json ]] && grep -qE '"(tasr\.panel|dpad\.tinyasr)"' "$shell_json"; then
   tmp="$shell_json.tmp.$$"
   if jq '.bar |= walk(if type == "array"
-        then map(select(.id? != "tasr.panel")) else . end)' \
+        then map(select(.id? != "tasr.panel" and .id? != "dpad.tinyasr")) else . end)' \
         "$shell_json" > "$tmp" 2>/dev/null; then
     chmod --reference="$shell_json" "$tmp" 2>/dev/null || true
     mv "$tmp" "$shell_json"
   else
     rm -f "$tmp"
-    echo "warning: could not edit $shell_json — remove the TinyASR widget by hand"
+    echo "warning: could not edit $shell_json — remove the widget by hand"
   fi
 fi
-rm -rf "$config_home/omarchy/plugins/tasr.panel"
+rm -rf "$config_home/omarchy/plugins/tasr.panel" \
+      "$config_home/omarchy/plugins/dpad.tinyasr"
 
 # Our menu rows (Setup/Remove entries), current and pre-rename names
 menu="$config_home/omarchy/extensions/omarchy-menu.jsonc"

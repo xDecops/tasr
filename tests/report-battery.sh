@@ -33,6 +33,21 @@ STUB
 chmod +x "$T/stubs/omarchy-shell"
 export STUB_LOG="$T/stubs/omarchy-shell.log"
 export PATH="$T/stubs:$PATH"
+# systemctl and notifications also leave $HOME (make-default stops the
+# Superwhisper service and notifies) — stub them the same way; is-active
+# always reports "inactive" so no stop is ever attempted against the real one.
+cat > "$T/stubs/systemctl" <<'STUB'
+#!/bin/bash
+echo "STUB systemctl $*" >> "${STUB_LOG:-/dev/null}"
+case "$*" in *is-active*) exit 3 ;; esac
+exit 0
+STUB
+cat > "$T/stubs/omarchy-notification-send" <<'STUB'
+#!/bin/bash
+echo "STUB notify $*" >> "${STUB_LOG:-/dev/null}"
+exit 0
+STUB
+chmod +x "$T/stubs/systemctl" "$T/stubs/omarchy-notification-send"
 # ---------------------------------------------------------------------------
 ln -s "${CARGO_HOME:-$ORIG_HOME/.cargo}" "$HOME/.cargo"
 # rustup proxies resolve toolchains via $HOME/.rustup — point at the real one
@@ -79,6 +94,71 @@ if ./install.sh --key 'BAD "KEY"' >"$T/i5.log" 2>&1; then
   bad "F21: hostile key accepted"
 else
   grep -q "must not contain" "$T/i5.log" && ok "F21: rejected with message" || bad "F21: rejected but no message"
+fi
+
+echo "== R2-A: make-default vs legacy backend value =="
+mkdir -p "$XDG_CONFIG_HOME/omarchy/defaults"
+echo "tinyasr" > "$XDG_CONFIG_HOME/omarchy/defaults/dictation"
+out=$(tinyasr-dictate make-default 2>"$T/r2a.err"); rc=$?
+newval=$(cat "$XDG_CONFIG_HOME/omarchy/defaults/dictation" 2>/dev/null)
+if [[ $rc -eq 0 && "$newval" == "tasr" ]] \
+   && jq -e '.actions | index("backend→tasr")' <<<"$out" >/dev/null 2>&1; then
+  ok "R2-A: legacy tinyasr normalized to tasr"
+else
+  bad "R2-A: rc=$rc value='$newval' out=$out err=$(head -1 "$T/r2a.err" 2>/dev/null)"
+fi
+echo "tasr" > "$XDG_CONFIG_HOME/omarchy/defaults/dictation"
+out=$(tinyasr-dictate make-default 2>/dev/null)
+acts=$(jq -c '.actions' <<<"$out" 2>/dev/null)
+[[ "$acts" == "[]" ]] && ok "R2-A: already-tasr is a clean no-op" \
+  || bad "R2-A: pointlessly re-switched (actions=$acts)"
+
+echo "== R2-B: legacy dpad.tinyasr plugin cleaned by install =="
+mkdir -p "$XDG_CONFIG_HOME/omarchy/plugins/dpad.tinyasr"
+printf '{\n  "schemaVersion": 1\n}\n' > "$XDG_CONFIG_HOME/omarchy/plugins/dpad.tinyasr/manifest.json"
+python3 - "$XDG_CONFIG_HOME/omarchy/shell.json" <<'PY'
+import json, os, sys
+p = sys.argv[1]
+d = {}
+if os.path.exists(p) and os.path.getsize(p):
+    d = json.load(open(p))
+bar = d.setdefault("bar", {})
+def seed(o):
+    if isinstance(o, list):
+        if o and isinstance(o[0], dict) and "id" in o[0]:
+            o.append({"id": "dpad.tinyasr"}); return True
+        return any(seed(x) for x in o)
+    if isinstance(o, dict):
+        return any(seed(v) for v in o.values())
+    return False
+if not seed(bar):
+    bar.setdefault("sections", []).append(
+        {"id": "right", "widgets": [{"id": "dpad.tinyasr"}]})
+json.dump(d, open(p, "w"), indent=2)
+open(p, "a").write("\n")
+PY
+if ./install.sh >"$T/r2b.log" 2>&1; then
+  [[ ! -d "$XDG_CONFIG_HOME/omarchy/plugins/dpad.tinyasr" ]] \
+    && ok "R2-B: legacy plugin dir removed" || bad "R2-B: legacy dir remains"
+  grep -q '"dpad.tinyasr"' "$XDG_CONFIG_HOME/omarchy/shell.json" 2>/dev/null \
+    && bad "R2-B: legacy placement remains" || ok "R2-B: legacy placement cleaned"
+  grep -q "legacy plugin id" "$T/r2b.log" \
+    && ok "R2-B: install reported the cleanup" || bad "R2-B: no cleanup log line"
+else
+  bad "R2-B: install failed"; tail -3 "$T/r2b.log"
+fi
+
+echo "== R2-C: --langs unions with installed packs =="
+sed -i 's/^packs = .*/packs = ["en"]/' "$XDG_CONFIG_HOME/tinyasr/config.toml"
+if ./install.sh --langs de >"$T/r2c.log" 2>&1; then
+  got=$(grep '^packs' "$XDG_CONFIG_HOME/tinyasr/config.toml")
+  [[ "$got" == 'packs = ["en","de"]' ]] \
+    && ok "R2-C: --langs de yields [\"en\",\"de\"] (en survived)" \
+    || bad "R2-C: got: $got"
+  [[ -f "$XDG_DATA_HOME/tinyasr/models/en-es-it-pt.tzf" ]] \
+    && ok "R2-C: en pack still on disk and listed" || bad "R2-C: en pack lost"
+else
+  bad "R2-C: install --langs de failed"; tail -3 "$T/r2c.log"
 fi
 
 echo "== F7: menu rows on a fresh home =="

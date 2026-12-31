@@ -29,7 +29,7 @@ bash ~/.config/omarchy/plugins/tasr.panel/install.sh
 ```bash
 git clone https://github.com/xDecops/tasr && cd tasr
 ./install.sh                     # languages from config (default: en)
-./install.sh --langs de,en       # choose languages
+./install.sh --langs de,en       # ADD languages (union — never drops installed ones)
 ./install.sh --no-keybind        # don't add the keybinding
 ```
 

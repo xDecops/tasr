@@ -400,7 +400,7 @@ case "${1:-toggle}" in
     cur="$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/defaults/dictation" 2>/dev/null || true)"
     actions=()
     failed=()
-    if [[ "$cur" != "tinyasr" ]]; then
+    if [[ "$cur" != "tasr" ]]; then
       if command -v omarchy-dictation-use >/dev/null 2>&1 \
          && out="$(omarchy-dictation-use tasr 2>&1)"; then
         actions+=("backend→tasr")
