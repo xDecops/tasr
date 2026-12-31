@@ -1,0 +1,40 @@
+# TinyASR dictation configuration
+# Copied to ~/.config/tinyasr/config.toml on install (edit there, not here).
+
+# Language for transcription: "auto" detects per recording via tinylid,
+# or a fixed code like "en", "sk". Must belong to an installed pack.
+language = "auto"
+
+# Installed language packs (each ~30-38 MB). Used to resolve "auto" results.
+# Add more with: ./install.sh --langs <codes>   (see HowToAddLanguage.md)
+packs = ["en", "sk"]
+
+# Microphone: PulseWire device name from `pw-dump | jq ...`, "" = system default
+mic = ""
+
+# true = type the result into the focused window, false = clipboard only
+paste = true
+
+# Worker threads for transcription. 0 = single thread (slowest on most CPUs),
+# 4 is a good default; set to 0 if you notice CPU spikes while dictating.
+threads = 4
+
+# Keep models resident in a warm background daemon so each dictation only
+# pays for inference, not model loading (~55 MB RAM per preloaded pack;
+# ~150 MB with en+sk+tinylid, as measured). false = cold CLI path.
+daemon = true
+
+# Bias decoding toward your personal vocabulary: comma-separated words,
+# names or terms you dictate often. The decoder prefers them when the audio
+# is close — it never forces them. Keep the list short/specific.
+# Ships with an Omarchy starter list — replace or extend with your own terms.
+bias = "Omarchy, Hyprland, WirePlumber, Wayland"
+
+# Optional strength for the list above; engine default when omitted or <= 0.
+# bias_score = 1.5
+
+# Show a desktop notification with the transcript snippet after each dictation
+notify = true
+
+# Play start/stop/end cues while dictating
+cues = true

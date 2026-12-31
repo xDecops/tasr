@@ -1,0 +1,11 @@
+# TinyASR vocabulary: fix words the recognizer keeps getting wrong.
+# Applied after transcription, before the text is typed.
+#
+# One rule per line:   misheard = corrected
+# The FIRST "=" splits; both sides are literal text (no patterns).
+# Lines starting with "#" are ignored.
+#
+# Examples:
+# JareScripting = transcribing
+# super whisper = Superwhisper
+# om archy = Omarchy

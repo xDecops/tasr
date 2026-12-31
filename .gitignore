@@ -1,0 +1,11 @@
+# upstream engine clone (1+ GB, cloned by install.sh)
+vendor/
+
+# test audio
+testdata/*.flac
+testdata/*.wav
+
+# build outputs
+*.o
+*.a
+/tmp/

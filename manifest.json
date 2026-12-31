@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "tasr.panel",
+  "name": "TASR",
+  "version": "1.0.0",
+  "author": "xDecops",
+  "license": "Apache-2.0",
+  "description": "Offline voice dictation — recording state, last transcript, language and quick settings in the bar, powered by Telegram's TinyASR engine.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "TASR",
+    "description": "Recording state, models warm/cold, last transcript, and quick dictation settings.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

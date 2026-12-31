@@ -1,0 +1,77 @@
+#!/bin/bash
+
+# omarchy:summary=Remove TinyASR dictation and its desktop integration
+
+set -e
+
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+
+echo "Removing TinyASR dictation..."
+
+if command -v omarchy-dictation-tinyasr >/dev/null 2>&1; then
+  omarchy-dictation-tinyasr stop >/dev/null 2>&1 || true
+fi
+if command -v tinyasr-dictate >/dev/null 2>&1; then
+  tinyasr-dictate daemon-stop >/dev/null 2>&1 || true
+fi
+
+# Only step back when WE are the default — otherwise pick a backend again in
+# Setup > Defaults > Dictation afterwards (Omarchy hides stock dictation keys
+# while no backend is selected).
+backend_config="$config_home/omarchy/defaults/dictation"
+if [[ -f $backend_config && $(< "$backend_config") == "tinyasr" ]]; then
+  rm "$backend_config"
+fi
+
+# Installed pieces. Models, config, vocabulary and history are kept,
+# mirroring how superwhisper's remover treats user data.
+for f in tinyasr tasr tinyasr-transcribe tinyasr-dictate \
+         omarchy-dictation-tinyasr omarchy-install-dictation-tinyasr; do
+  rm -f "$HOME/.local/bin/$f"
+done
+rm -f "$HOME/.local/bin/omarchy-remove-dictation-tinyasr"  # ourselves, last
+
+# Our personal keybind block: the comment lines and any o.bind line that
+# carries our description — independent addresses, so a --key we no longer
+# remember (or the user's own binds added afterwards) can never be eaten.
+bindings="$config_home/hypr/bindings.lua"
+if [[ -f $bindings ]]; then
+  sed -i \
+    -e '/^-- TinyASR local dictation/d' \
+    -e '/^o\.bind(.*"TinyASR dictation"/d' \
+    "$bindings"
+fi
+
+# Bar widget: disable the plugin properly, drop our placement from shell.json
+# (hot-reloads the shell), then remove the plugin folder.
+if command -v omarchy >/dev/null 2>&1; then
+  omarchy plugin disable tasr.panel >/dev/null 2>&1 || true
+fi
+shell_json="$config_home/omarchy/shell.json"
+if [[ -f $shell_json ]] && grep -q '"tasr.panel"' "$shell_json"; then
+  tmp="$shell_json.tmp.$$"
+  if jq '.bar |= walk(if type == "array"
+        then map(select(.id? != "tasr.panel")) else . end)' \
+        "$shell_json" > "$tmp" 2>/dev/null; then
+    chmod --reference="$shell_json" "$tmp" 2>/dev/null || true
+    mv "$tmp" "$shell_json"
+  else
+    rm -f "$tmp"
+    echo "warning: could not edit $shell_json — remove the TinyASR widget by hand"
+  fi
+fi
+rm -rf "$config_home/omarchy/plugins/tasr.panel"
+
+# Our menu rows (Setup/Remove entries), if install.sh added them
+menu="$config_home/omarchy/extensions/omarchy-menu.jsonc"
+if [[ -f $menu ]] && grep -q 'dictation.tinyasr' "$menu"; then
+  sed -i '/"setup\.default\.dictation\.tinyasr"/d; /"remove\.dictation\.tinyasr"/d' "$menu"
+fi
+
+omarchy-restart-hyprctl 2>/dev/null || hyprctl reload 2>/dev/null || true
+
+echo "Removed. Models, config, vocabulary and history kept at"
+echo "  $data_home/tinyasr and $config_home/tinyasr (delete manually to drop them)."
+echo "Pick a dictation backend in Setup > Defaults > Dictation to restore"
+echo "Omarchy's stock dictation keys (Superwhisper, Hex or Voxtype)."

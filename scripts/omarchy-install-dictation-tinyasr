@@ -1,0 +1,35 @@
+#!/bin/bash
+
+# omarchy:summary=Install and configure TinyASR dictation
+# omarchy:args=[--background]
+
+set -e
+
+background=false
+if [[ ${1:-} == "--background" ]]; then
+  background=true
+elif (($# > 0)); then
+  echo "Usage: omarchy install dictation tinyasr [--background]" >&2
+  exit 1
+fi
+
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+# The private repository this install came from, recorded by install.sh.
+repo="$(cat "$config_home/tinyasr/install-path" 2>/dev/null || true)"
+if [[ -z $repo || ! -f $repo/install.sh ]]; then
+  repo="$HOME/Projects/omarchy-tinyasr"
+fi
+if [[ ! -f $repo/install.sh ]]; then
+  echo "omarchy-tinyasr repository not found (checked $repo)."
+  echo "Run install.sh from your clone first; it records its path in $config_home/tinyasr/install-path."
+  exit 1
+fi
+
+[[ $background == "false" ]] && echo "Installing TinyASR dictation..."
+bash "$repo/install.sh"          # idempotent: engine, models, scripts, keybind
+omarchy-dictation-use tinyasr
+omarchy-restart-hyprctl
+if [[ $background == "false" ]]; then
+  omarchy-notification-send "TinyASR" "Default dictation backend set. Alt+Space and Right Alt now dictate with TinyASR." -t 10000 >/dev/null 2>&1 || true
+fi

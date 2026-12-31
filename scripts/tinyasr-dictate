@@ -1,0 +1,452 @@
+#!/usr/bin/env bash
+# tinyasr-dictate — push-to-talk style dictation powered by TinyASR.
+#
+#   tinyasr-dictate           toggle: start recording / stop + transcribe + paste
+#   tinyasr-dictate start     start recording explicitly
+#   tinyasr-dictate stop      stop, transcribe and paste
+#   tinyasr-dictate cancel    stop and discard the recording
+#   tinyasr-dictate status    print state as JSON
+#   tinyasr-dictate daemon-stop   stop the warm model daemon
+set -euo pipefail
+
+CFG="${XDG_CONFIG_HOME:-$HOME/.config}/tinyasr/config.toml"
+SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/tinyasr"
+MODELS="$SHARE/models"
+REC="$SHARE/recording.wav"
+PIDF="$SHARE/recorder.pid"
+STATEF="$SHARE/state"
+HIST="$SHARE/history.log"
+SOCK="$SHARE/serve.sock"
+SPID="$SHARE/serve.pid"
+SLOG="$SHARE/serve.log"
+
+mkdir -p "$SHARE"
+
+# One dictation at a time: Alt+X bypasses omarchy-dictation's flock, so we
+# take our own (background children close fd 9 so they don't hold it).
+exec 9> "$SHARE/dictate.lock"
+if ! flock -w 5 9; then
+  echo '{"error":"dictation busy"}'
+  exit 1
+fi
+
+cfg() { # cfg <key> <default>
+  local v
+  v="$(sed -n "s/^$1[[:space:]]*=[[:space:]]*//p" "$CFG" 2>/dev/null | head -1)"
+  v="${v%%#*}"
+  v="$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//')"
+  printf '%s' "${v:-$2}"
+}
+
+notify() {
+  command -v omarchy-notification-send >/dev/null 2>&1 \
+    && omarchy-notification-send "TinyASR" "$1" >/dev/null 2>&1 || true
+}
+
+notify_setting() { # honor notify=false for result errors (success path already does)
+  if [[ "$(cfg notify true)" == "true" ]]; then
+    notify "$1"
+  fi
+}
+
+cue() { # cue <start|stop|err> — plays to completion (bounded) so the tone
+  # is never cut short by this script exiting right after.
+  [[ "$(cfg cues true)" == "true" ]] || return 0
+  local f="$SHARE/cue-$1.wav"
+  if [[ ! -f "$f" ]]; then
+    case "$1" in
+      start) # single mid beep: "mic is live"
+        ffmpeg -y -loglevel error -f lavfi -i "sine=frequency=660:duration=0.07" \
+          -af "afade=t=out:st=0.03:d=0.04" "$f" 2>/dev/null || return 0 ;;
+      stop) # two descending notes: "finished", clearly unlike the start beep
+        ffmpeg -y -loglevel error -f lavfi -i "sine=frequency=880:duration=0.06" \
+          -f lavfi -i "sine=frequency=587:duration=0.08" \
+          -filter_complex "[0:a][1:a]concat=n=2:v=0:a=1,afade=t=out:st=0.10:d=0.04" \
+          "$f" 2>/dev/null || return 0 ;;
+      err) # low buzz: something went wrong
+        ffmpeg -y -loglevel error -f lavfi -i "sine=frequency=220:duration=0.12" \
+          -af "afade=t=out:st=0.06:d=0.06" "$f" 2>/dev/null || return 0 ;;
+    esac
+  fi
+  pw-play "$f" >/dev/null 2>&1 9>&- &
+  local pid=$! i
+  for i in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+}
+
+# ---------- warm daemon (resident models) ----------
+
+sock_client() { # sock_client <socket> <request>  → response on stdout, rc 1 on transport error
+  python3 -c '
+import os, socket, sys
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(float(os.environ.get("DAEMON_TIMEOUT", "0.5")))
+    s.connect(sys.argv[1])
+    s.sendall(sys.argv[2].encode() + b"\n")
+    s.shutdown(socket.SHUT_WR)
+    buf = b""
+    while True:
+        d = s.recv(65536)
+        if not d:
+            break
+        buf += d
+    sys.stdout.write(buf.decode("utf-8", "replace"))
+except OSError:
+    sys.exit(1)
+' "$1" "$2"
+}
+
+daemon_ping() { sock_client "$SOCK" "" >/dev/null 2>&1; }
+
+daemon_alive() {
+  [[ -f "$SPID" ]] && kill -0 "$(cat "$SPID" 2>/dev/null)" 2>/dev/null
+}
+
+spawn_daemon() { # start if needed, do NOT wait for warm-up
+  [[ "$(cfg daemon true)" == "true" ]] || return 1
+  daemon_ping && return 0
+  daemon_alive && return 0
+  local packs
+  packs="$(sed -n 's/^packs[[:space:]]*=[[:space:]]*//p' "$CFG" | sed 's/#.*//' \
+    | tr -d '[]\"'"'"' ' || true)"
+  : > "$SLOG"
+  nohup tinyasr-transcribe --serve --socket "$SOCK" \
+    --threads "$(cfg threads 4)" --preload "${packs:-en}" >>"$SLOG" 2>&1 9>&- &
+  echo $! > "$SPID"
+  return 0
+}
+
+ensure_daemon() { # spawn if needed, then wait until it answers (warm-up happens here)
+  spawn_daemon || return 1
+  local i
+  for i in $(seq 1 30); do
+    daemon_ping && return 0
+    if ! daemon_alive; then
+      # it died during warm-up; give up on the fast path
+      break
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+# ---------- recording ----------
+
+recording() {
+  [[ -f "$PIDF" ]] || return 1
+  local pid
+  pid="$(cat "$PIDF" 2>/dev/null || true)"
+  [[ -n "$pid" ]] || return 1
+  kill -0 "$pid" 2>/dev/null || return 1
+  # after a hard kill the PID can be reused — only trust a live pw-record (F17)
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -q "pw-record" || return 1
+}
+
+start() {
+  recording && { echo '{"phase":"recording"}'; return 0; }
+  if [[ ! -f "$CFG" ]]; then
+    notify "Missing config: $CFG"; cue err; exit 1
+  fi
+  if [[ ! -f "$MODELS/.ready" ]]; then
+    notify "TinyASR models missing — run install.sh first"; cue err; exit 1
+  fi
+  local mic; mic="$(cfg mic "")"
+  local args=(--rate=16000 --channels=1 --format=s16 --container=wav)
+  [[ -n "$mic" ]] && args+=(--target "$mic")
+  rm -f "$REC"
+  # stdout/stderr AND fd9 detached: captured output must not hang on the
+  # recorder (F5), and the recorder must not hold our lock (F17)
+  pw-record "${args[@]}" "$REC" >/dev/null 2>&1 9>&- &
+  echo $! > "$PIDF"
+  date +%s > "$STATEF"
+  cue start
+  spawn_daemon || true   # warm the models while the user is still speaking
+  write_state recording || true
+  echo '{"phase":"recording"}'
+}
+
+finish() { # finish <transcribe|cancel>
+  local how="$1"
+  if ! recording; then
+    rm -f "$PIDF" "$STATEF"
+    echo '{"phase":"idle","note":"not recording"}'
+    return 0
+  fi
+  local pid; pid="$(cat "$PIDF")"
+  kill -TERM "$pid" 2>/dev/null || true
+  # the recorder may belong to an earlier invocation — poll until it exits
+  for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+  rm -f "$PIDF"
+  local started; started="$(cat "$STATEF" 2>/dev/null || echo 0)"; rm -f "$STATEF"
+  local secs=$(( $(date +%s) - started ))
+  write_state idle || true   # microphone closed — the panel can drop the dot now
+
+  if [[ "$how" == "cancel" ]]; then
+    rm -f "$REC"
+    cue err
+    echo '{"phase":"idle","cancelled":true}'
+    return 0
+  fi
+
+  if [[ ! -s "$REC" ]]; then
+    cue err; notify_setting "No recording captured"
+    echo '{"phase":"idle","error":"empty recording"}'
+    return 0
+  fi
+
+  # the second press is acknowledged NOW, before the 1-2s of transcription —
+  # the distinct stop tone is what tells the user the recording is captured
+  cue stop
+
+  local out="" errtxt="" text lang
+
+  # fast path: warm daemon (models already in RAM)
+  local req
+  req="$(python3 -c '
+import json, sys
+print(json.dumps({
+    "threads": int(sys.argv[1] or 0),
+    "lang": sys.argv[2] or "auto",
+    "wav": sys.argv[3],
+    "bias": sys.argv[4] or "",
+    "score": float(sys.argv[5] or 0),
+}))' "$(cfg threads 0)" "$(cfg language auto)" "$REC" "$(cfg bias "")" "$(cfg bias_score 0)")"
+  if ensure_daemon; then
+    out="$(DAEMON_TIMEOUT=60 sock_client "$SOCK" "$req" 2>/dev/null || true)"
+    if [[ -n "$out" ]]; then
+      local e
+      e="$(jq -r '.error // empty' <<<"$out" 2>/dev/null || true)"
+      [[ -n "$e" ]] && { errtxt="$e"; out=""; }
+    fi
+  fi
+
+  # cold path: one-shot CLI (daemon disabled, missing, or failing)
+  if [[ -z "$out" && -z "$errtxt" ]]; then
+    if ! out="$(tinyasr-transcribe --models "$MODELS" \
+          --lang "$(cfg language auto)" --threads "$(cfg threads 0)" \
+          --bias "$(cfg bias "")" --bias-score "$(cfg bias_score 0)" "$REC" 2>&1)"; then
+      errtxt="$out"
+      out=""
+    fi
+  fi
+
+  if [[ -n "$errtxt" ]]; then
+    cue err; notify_setting "Transcription failed"
+    printf '{"phase":"idle","error":%s}\n' \
+      "$(jq -Rn --arg e "${errtxt:0:200}" '$e')"
+    return 0
+  fi
+
+  text="$(jq -r '.text // empty' <<<"$out")"
+  lang="$(jq -r '.lang // empty' <<<"$out")"
+  rm -f "$REC"
+
+  if [[ -z "${text// }" ]]; then
+    cue err
+    if [[ "$(cfg language auto)" != "auto" ]]; then
+      # F14: with a fixed language, silence usually means the wrong pack
+      notify_setting "No speech detected in '$(cfg language auto)' — try language = auto"
+    else
+      notify_setting "No speech detected"
+    fi
+    echo '{"phase":"idle","speech":false}'
+    return 0
+  fi
+
+  # vocabulary fixes: literal replacements from ~/.config/tinyasr/vocab.txt
+  VOCAB="${XDG_CONFIG_HOME:-$HOME/.config}/tinyasr/vocab.txt"
+  if [[ -s "$VOCAB" ]]; then
+    if fixed="$(VOCAB="$VOCAB" TEXT="$text" python3 -c '
+import os, sys
+text = os.environ["TEXT"]
+try:
+    with open(os.environ["VOCAB"], encoding="utf-8") as fh:
+        lines = fh.readlines()
+except OSError:
+    sys.exit(0)
+for line in lines:
+    line = line.strip()
+    if not line or line.startswith("#"):
+        continue
+    sep = "=" if "=" in line else ("\t" if "\t" in line else None)
+    if not sep:
+        continue
+    wrong, _, right = line.partition(sep)
+    wrong, right = wrong.strip(), right.strip()
+    if wrong:
+        text = text.replace(wrong, right)
+print(text, end="")
+' 2>/dev/null)" && [[ -n "$fixed" ]]; then
+      text="$fixed"
+    fi
+  fi
+
+  if [[ "$(cfg paste true)" == "true" ]]; then
+    wtype -- "$text"
+  else
+    printf '%s' "$text" | wl-copy
+  fi
+  printf '%s\t%s\t%s\n' "$(date -Iseconds)" "$lang" "$text" >> "$HIST"
+  write_state idle || true   # refresh last transcript for the panel
+
+  if [[ "$(cfg notify true)" == "true" ]]; then
+    local snip="${text:0:80}"; [[ ${#text} -gt 80 ]] && snip+="…"
+    notify "[$lang · ${secs}s] $snip"
+  fi
+  jq -cn --arg t "$text" --arg l "$lang" --argjson s "$secs" \
+    '{phase:"idle", lang:$l, seconds:$s, text:$t}'
+}
+
+daemon_status() { daemon_ping && echo up || echo down; }
+
+# State file for the bar panel (tasr.panel) — WatchedFile/inotify, no polling.
+# Carries: phase, daemon, last transcript, current settings (for the popup's
+# toggles/segments) and the last three dictations (history rows).
+# Best-effort only: dictation must never fail because the panel file couldn't write.
+write_state() { # write_state <recording|idle>
+  local phase="$1" daemon last=null hist="[]" line ts lg tx backend
+  daemon="$(daemon_ping && echo up || echo down)"
+  backend="$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/defaults/dictation" 2>/dev/null || true)"
+  line="$(tail -n1 "$HIST" 2>/dev/null || true)"
+  if [[ -n "$line" ]]; then
+    IFS=$'\t' read -r ts lg tx <<< "$line"
+    last="$(jq -Rcn --arg t "${tx:-}" --arg l "${lg:-}" --arg ts "${ts:-}" \
+      '{text:$t, lang:$l, ts:$ts}' 2>/dev/null || echo null)"
+  fi
+  if [[ -s "$HIST" ]]; then
+    hist="$(tail -n3 "$HIST" | jq -R -s -c '
+      split("\n") | map(select(length > 0) | split("\t")
+      | {ts: (.[0] // ""), lang: (.[1] // ""), text: (.[2:] | join("\t"))})
+      | reverse' 2>/dev/null || echo "[]")"
+  fi
+  jq -n --arg p "$phase" --arg d "$daemon" --argjson l "$last" \
+    --arg b "${backend:-none}" \
+    --arg lang "$(cfg language auto)" --arg paste "$(cfg paste true)" \
+    --arg notify "$(cfg notify true)" --arg cues "$(cfg cues true)" \
+    --arg packs "$(cfg packs '[]')" --argjson hist "$hist" \
+    '{phase: $p, daemon: $d, backend: $b, last: $l,
+      settings: {language: $lang,
+                 paste: ($paste == "true"),
+                 notify: ($notify == "true"),
+                 cues: ($cues == "true"),
+                 packs: (try ($packs | fromjson) catch [])},
+      history: $hist}' > "$SHARE/state.json" 2>/dev/null || true
+}
+
+json_array() { # args... -> JSON array string ([] for no args)
+  if [[ $# -eq 0 ]]; then echo '[]'; else printf '%s\n' "$@" | jq -R . | jq -cs .; fi
+}
+
+case "${1:-toggle}" in
+  toggle)  if recording; then finish transcribe; else start; fi ;;
+  start)   start ;;
+  stop)    finish transcribe ;;
+  cancel)  finish cancel ;;
+  status)
+    jq -cn --arg p "$(recording && echo recording || echo idle)" \
+      --argjson t "$(recording && cat "$STATEF" || echo 0)" \
+      --arg d "$(daemon_status)" '{phase:$p, started:$t, daemon:$d}'
+    ;;
+  set) # tinyasr-dictate set <language|paste|notify|cues> <value>
+    key="${2:-}"
+    value="${3:-}"
+    case "$key" in
+      language)
+        if ! [[ "$value" == "auto" || "$value" =~ ^[A-Za-z0-9]{2,12}([_-][A-Za-z0-9]{1,12})*$ ]]; then
+          jq -Rn --arg e "invalid language code: ${value:-<empty>}" '{"error":$e}'; exit 1
+        fi
+        new="\"$value\"" ;;
+      paste|notify|cues)
+        if ! [[ "$value" == "true" || "$value" == "false" ]]; then
+          jq -Rn --arg e "$key must be true or false" '{"error":$e}'; exit 1
+        fi
+        new="$value" ;;
+      *)
+        jq -Rn --arg e "unknown setting: ${key:-<empty>} (language|paste|notify|cues)" '{"error":$e}'
+        exit 1 ;;
+    esac
+    if [[ ! -f "$CFG" ]]; then
+      jq -Rn --arg e "missing config: $CFG" '{"error":$e}'; exit 1
+    fi
+    if grep -q "^$key[[:space:]]*=" "$CFG"; then
+      sed -i "s|^$key[[:space:]]*=.*|$key = $new|" "$CFG"   # GNU sed: temp file + rename
+    else
+      printf '%s = %s\n' "$key" "$new" >> "$CFG"
+    fi
+    write_state "$(recording && echo recording || echo idle)" || true
+    jq -cn --arg k "$key" --arg v "$value" '{ok:true, key:$k, value:$v}'
+    ;;
+  retype) # tinyasr-dictate retype <N> — N-th newest dictation, typed again
+    n="${2:-1}"
+    if ! [[ "$n" =~ ^[1-9][0-9]{0,2}$ ]]; then
+      jq -Rn --arg e "usage: tinyasr-dictate retype <1-999>" '{"error":$e}'; exit 1
+    fi
+    line="$(tail -n "$n" "$HIST" 2>/dev/null | head -n1)"
+    if [[ -z "$line" ]]; then
+      jq -Rn --arg e "no history to retype" '{"error":$e}'; exit 0
+    fi
+    IFS=$'\t' read -r ts lg tx <<< "$line"
+    if [[ "$(cfg paste true)" == "true" ]]; then
+      wtype -- "$tx"
+    else
+      printf '%s' "$tx" | wl-copy
+    fi
+    cue stop
+    jq -cn --argjson n "$n" --arg l "${lg:-}" --arg t "${tx:-}" \
+      '{ok:true, n:$n, lang:$l, text:$t}'
+    ;;
+  make-default) # make TinyASR Omarchy's dictation backend and turn Superwhisper off
+    # (all without an agent: this is what the popup's button runs)
+    cur="$(cat "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/defaults/dictation" 2>/dev/null || true)"
+    actions=()
+    failed=()
+    if [[ "$cur" != "tinyasr" ]]; then
+      if command -v omarchy-dictation-use >/dev/null 2>&1 \
+         && out="$(omarchy-dictation-use tinyasr 2>&1)"; then
+        actions+=("backend→tinyasr")
+        omarchy-restart-hyprctl >/dev/null 2>&1 || hyprctl reload >/dev/null 2>&1 || true
+      else
+        failed+=("backend: ${out:-omarchy-dictation-use missing}")
+      fi
+    fi
+    # Superwhisper's Ctrl+Alt+Space comes from shortcuts.lua, which Omarchy
+    # only loads while Superwhisper IS the backend — the flip alone disarms
+    # it (verified in REPORT.md Q2). We additionally stop its service so it
+    # is fully off; restore with: systemctl --user start superwhisper.service
+    # (or flip back: omarchy-dictation-use superwhisper && omarchy-restart-hyprctl)
+    if command -v systemctl >/dev/null 2>&1 \
+       && systemctl --user is-active --quiet superwhisper.service 2>/dev/null; then
+      if systemctl --user stop superwhisper.service >/dev/null 2>&1; then
+        actions+=("superwhisper-stopped")
+      else
+        failed+=("superwhisper-stop")
+      fi
+    fi
+    write_state "$(recording && echo recording || echo idle)" || true
+    if [[ ${#failed[@]} -eq 0 ]]; then
+      if [[ $(json_array "${actions[@]}") == "[]" ]]; then
+        notify_setting "TinyASR is already the default backend"
+      else
+        notify_setting "TinyASR is the default dictation backend. Superwhisper off — restore: systemctl --user start superwhisper.service"
+      fi
+      jq -cn --arg was "${cur:-none}" --argjson a "$(json_array "${actions[@]}")" \
+        '{ok: true, was: $was, actions: $a}'
+    else
+      jq -cn --arg was "${cur:-none}" --argjson a "$(json_array "${actions[@]}")" \
+        --argjson f "$(json_array "${failed[@]}")" \
+        '{ok: false, was: $was, actions: $a, failed: $f}'
+      exit 1
+    fi
+    ;;
+  refresh) # rewrite the panel state (e.g. after editing config externally)
+    write_state "$(recording && echo recording || echo idle)" || true
+    echo '{"refreshed":true}'
+    ;;
+  daemon-stop)
+    if daemon_alive; then kill "$(cat "$SPID")" 2>/dev/null || true; fi
+    rm -f "$SPID" "$SOCK"
+    write_state idle || true
+    echo '{"daemon":"stopped"}'
+    ;;
+  *) echo "usage: tinyasr-dictate [toggle|start|stop|cancel|status|set|retype|refresh|make-default|daemon-stop]" >&2; exit 2 ;;
+esac

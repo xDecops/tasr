@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# install.sh — build and install TinyASR dictation for Omarchy.
+#
+#   ./install.sh                    install/update with languages from config (default: en,sk)
+#   ./install.sh --langs de,en      install/update with specific languages
+#   ./install.sh --key "ALT + X"    choose the dictation keybind
+#   ./install.sh --no-keybind       don't touch ~/.config/hypr/bindings.lua
+#   ./install.sh --rebuild          rebuild the engine even if present
+set -euo pipefail
+
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BIN_DIR="$HOME/.local/bin"
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/tinyasr"
+MODELS="$DATA_DIR/models"
+CFG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/tinyasr"
+CFG="$CFG_DIR/config.toml"
+VENDOR="$REPO_DIR/vendor/tinyasr"
+HF="https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models"
+
+LANGS=""
+KEYBIND="ALT + X"
+WANT_KEYBIND=true
+REBUILD=false
+
+# language -> pack file stem (see HowToAddLanguage.md for the full table)
+pack_for() {
+  case "$1" in
+    en|es|it|pt)                echo en-es-it-pt ;;
+    sk|pl|cs)                   echo pl-cs-sk ;;
+    fr|de)                      echo fr-de ;;
+    ru|uk)                      echo en-ru-uk ;;
+    fa)                         echo fa ;;
+    nl|sv|no|da|is|af)          echo nl-sv-no-da-is-af ;;
+    bg|sr|hr|bs|sl|mk)          echo bg-sr-hr-bs-sl-mk ;;
+    hu|fi|et)                   echo hu-fi-et ;;
+    lt|lv)                      echo lt-lv ;;
+    ro|sq)                      echo ro-sq ;;
+    tr|az)                      echo tr-az ;;
+    ka|hy)                      echo ka-hy ;;
+    kk|ky)                      echo kk-ky ;;
+    ta|te|kn|ml)                echo ta-te-kn-ml ;;
+    gu|bn|pa|si|or|as)          echo gu-bn-pa-si-or-as ;;
+    hi|mr|ur)                   echo hi-mr-ur ;;
+    id|ms)                      echo id-ms ;;
+    th|lo)                      echo th-lo ;;
+    ar|he|el|am|be|mn|my|vi|zh|ja|ko|uz|ku|tg|tk|yue) echo "$1" ;;
+    tt|ba)                      echo tt-ba ;;
+    *) return 1 ;;
+  esac
+}
+
+while (($#)); do
+  case "$1" in
+    --langs)    LANGS="${2:?--langs needs a value}"; shift 2 ;;
+    --key)      KEYBIND="${2:?--key needs a value}"; shift 2 ;;
+    --no-keybind) WANT_KEYBIND=false; shift ;;
+    --rebuild)  REBUILD=true; shift ;;
+    -h|--help)  sed -n '2,8p' "$0"; exit 0 ;;
+    *) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
+  esac
+done
+
+say() { printf '\033[1;36m▸\033[0m %s\n' "$*"; }
+die() { printf '\033[1;31m✗\033[0m %s\n' "$*" >&2; exit 1; }
+
+# --key is interpolated into Lua: reject characters that could break bindings.lua
+if [[ "$KEYBIND" == *\"* || "$KEYBIND" == *\\* || "$KEYBIND" == *"&"* || "$KEYBIND" == *$'\n'* ]]; then
+  die "--key must not contain double quotes, backslashes, ampersands or newlines"
+fi
+
+# one install at a time (concurrent runs used to race on models/scripts)
+mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+exec 9> "${XDG_CACHE_HOME:-$HOME/.cache}/omarchy-tinyasr-install.lock"
+flock -w 15 9 || die "another install is already running"
+
+# 1. dependencies ------------------------------------------------------------
+missing=()
+for cmd in gcc curl git ffmpeg jq pw-record wtype python3 wl-copy pw-play; do
+  command -v "$cmd" >/dev/null 2>&1 || missing+=("$cmd")
+done
+((${#missing[@]} == 0)) || die "missing dependencies: ${missing[*]}  (omarchy pkg add ${missing[*]})"
+
+# 2. rust toolchain (user-space rustup, no sudo) -----------------------------
+if ! command -v cargo >/dev/null 2>&1 && [[ ! -x "$HOME/.cargo/bin/cargo" ]]; then
+  say "installing Rust toolchain (rustup, user-space)"
+  # Security baseline: never pipe the network to a shell — download, then run.
+  mkdir -p "${XDG_CACHE_HOME:-$HOME/.cache}"
+  RUSTUP_INIT="${XDG_CACHE_HOME:-$HOME/.cache}/rustup-init.sh"
+  curl --proto '=https' --tlsv1.2 -fsSL -o "$RUSTUP_INIT" https://sh.rustup.rs
+  sh "$RUSTUP_INIT" -y --profile minimal
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+command -v cargo >/dev/null 2>&1 || die "cargo not on PATH after install"
+
+# 3. engine source (sparse: only src/include/root files — ~MB, not GB; the
+#    upstream repo checks 1.3 GB of model files into git, but models come
+#    from HuggingFace below, so a full clone is pure waste) -----------------
+# Pinned upstream commit — marketplace security baseline forbids unpinned
+# remote git, and it makes installs reproducible (report F15). To update the
+# engine: bump this SHA, then ./install.sh --rebuild.
+TINYASR_SHA="c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
+
+if [[ ! -f "$VENDOR/Cargo.toml" ]]; then
+  rm -rf "$VENDOR"   # interrupted clone or broken tree (F22)
+  say "fetching tinyasr source @ ${TINYASR_SHA:0:7} (sparse checkout, a few MB)"
+  git clone --filter=blob:none --sparse https://github.com/dkaraush/tinyasr "$VENDOR"
+  git -C "$VENDOR" sparse-checkout set src include
+fi
+# Enforce the pin on every run (covers pre-pin installs too)
+if [[ -f "$VENDOR/Cargo.toml" && -d "$VENDOR/.git" ]]; then
+  current_sha="$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null || true)"
+  if [[ -n "$current_sha" && "$current_sha" != "$TINYASR_SHA" ]]; then
+    say "pinning engine to ${TINYASR_SHA:0:7}"
+    git -C "$VENDOR" checkout -q "$TINYASR_SHA" 2>/dev/null \
+      || die "cannot check out pinned engine $TINYASR_SHA — upstream may have rewritten history; bump TINYASR_SHA in install.sh"
+  fi
+fi
+
+# 4. build static library ----------------------------------------------------
+if [[ ! -f "$VENDOR/target/release/libtinyasr.a" || "$REBUILD" == true ]]; then
+  say "building tinyasr (cargo, release, c-api)"
+  (cd "$VENDOR" && cargo build --release --features c-api)
+fi
+
+# 5. build + install our CLI -------------------------------------------------
+mkdir -p "$BIN_DIR"
+say "building tinyasr-transcribe"
+gcc -O2 -o "$BIN_DIR/tinyasr-transcribe" "$REPO_DIR/engine/tinyasr-transcribe.c" \
+  -I "$VENDOR/include" "$VENDOR/target/release/libtinyasr.a" -lm -lpthread -ldl
+chmod +x "$BIN_DIR/tinyasr-transcribe"
+
+# 6. scripts + Omarchy integration -------------------------------------------
+say "installing scripts to $BIN_DIR"
+install -m755 "$REPO_DIR/scripts/tinyasr-dictate" "$BIN_DIR/tinyasr-dictate"
+for f in omarchy-dictation-tinyasr omarchy-install-dictation-tinyasr omarchy-remove-dictation-tinyasr; do
+  if [[ -f "$REPO_DIR/scripts/$f" ]]; then
+    install -m755 "$REPO_DIR/scripts/$f" "$BIN_DIR/$f"
+  fi
+done
+# `tinyasr` doubles as the gate command Omarchy's dictation keybinds check for
+# (o.cmd_missing("tinyasr")); `tasr` is the short name to type: tasr file.wav
+ln -sf tinyasr-transcribe "$BIN_DIR/tinyasr"
+ln -sf tinyasr-transcribe "$BIN_DIR/tasr"
+
+# 7. config ------------------------------------------------------------------
+mkdir -p "$CFG_DIR"
+printf '%s\n' "$REPO_DIR" > "$CFG_DIR/install-path"   # how omarchy-install-dictation-tinyasr finds us
+if [[ ! -f "$CFG" ]]; then
+  say "writing default config to $CFG"
+  cp "$REPO_DIR/config/config.toml" "$CFG"
+fi
+if [[ ! -f "$CFG_DIR/vocab.txt" && -f "$REPO_DIR/config/vocab.txt" ]]; then
+  cp "$REPO_DIR/config/vocab.txt" "$CFG_DIR/vocab.txt"
+fi
+
+# 8. language resolution: --langs > config packs > default -------------------
+if [[ -z "$LANGS" ]]; then
+  LANGS="$(sed -n 's/^packs[[:space:]]*=[[:space:]]*//p' "$CFG" | sed 's/#.*//' \
+    | tr -d '[]\"'"'"' ' || true)"
+  LANGS="${LANGS:-en,sk}"
+fi
+
+# 9. models: download + decompress -------------------------------------------
+mkdir -p "$MODELS"
+declare -A NEED=()
+declare -A SEEN=()
+CODES=()
+IFS=',' read -ra _langs <<<"$LANGS"
+for lang in "${_langs[@]}"; do
+  lang="${lang// /}"
+  [[ -z "$lang" ]] && continue
+  stem="$(pack_for "$lang")" || die "unknown language '$lang' (see HowToAddLanguage.md)"
+  NEED["$stem"]=1
+  if [[ -z "${SEEN[$lang]+x}" ]]; then SEEN[$lang]=1; CODES+=("$lang"); fi
+done
+((${#NEED[@]} > 0)) || die "no languages resolved from: $LANGS"
+
+fetch() { # fetch <file>
+  local f="$1"
+  [[ -f "$MODELS/$f" ]] && return 0
+  say "downloading $f"
+  curl -fsSL --retry 3 -o "$MODELS/$f.part" "$HF/$f" && mv "$MODELS/$f.part" "$MODELS/$f"
+}
+
+for stem in "${!NEED[@]}"; do fetch "$stem.tzf.gz"; done
+fetch silero_vad.onnx.gz
+fetch tinylid.bin.gz
+fetch tinypar.tpar.gz
+
+for g in "$MODELS"/*.gz; do
+  out="${g%.gz}"
+  if [[ ! -f "$out" ]]; then
+    say "decompressing $(basename "$out")"
+    if ! gunzip -c "$g" > "$out.tmp" || [[ ! -s "$out.tmp" ]]; then
+      rm -f "$out.tmp"
+      die "decompression failed for $(basename "$g") — delete it and re-run to re-download"
+    fi
+    mv "$out.tmp" "$out"
+  fi
+done
+touch "$MODELS/.ready"
+
+# keep config's `packs` in sync with what is actually on disk — the popup's
+# language segment and the daemon preload both read it (F2)
+packs_json="$(printf '"%s",' "${CODES[@]}")"
+packs_json="[${packs_json%,}]"
+if grep -q '^packs[[:space:]]*=' "$CFG" 2>/dev/null; then
+  sed -i "s|^packs[[:space:]]*=.*|packs = $packs_json|" "$CFG"
+else
+  printf 'packs = %s\n' "$packs_json" >> "$CFG"
+fi
+say "config packs: $packs_json"
+
+# 10. keybind ----------------------------------------------------------------
+BINDINGS="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/bindings.lua"
+if [[ "$WANT_KEYBIND" == true ]]; then
+  mkdir -p "${BINDINGS%/*}"
+  touch "$BINDINGS"
+  if grep -q '"TinyASR dictation"' "$BINDINGS" 2>/dev/null; then
+    # F11: a changed --key replaces our line instead of being silently ignored
+    say "updating keybind to: $KEYBIND"
+    sed -i "s|^o\.bind(\"[^\"]*\", \"TinyASR dictation\".*|o.bind(\"$KEYBIND\", \"TinyASR dictation\", \"tinyasr-dictate toggle\")|" "$BINDINGS"
+  else
+    say "adding keybind: $KEYBIND"
+    cat >> "$BINDINGS" <<EOF
+
+-- TinyASR local dictation (offline STT, installed by omarchy-tinyasr)
+o.bind("$KEYBIND", "TinyASR dictation", "tinyasr-dictate toggle")
+EOF
+  fi
+  command -v hyprctl >/dev/null 2>&1 && hyprctl reload >/dev/null 2>&1 || true
+fi
+
+# 11. bar panel ----------------------------------------------------------------
+# Marketplace layout: the repository ROOT is the plugin (manifest.json lives
+# here) — deploy copies just the plugin files; if this repo already IS the
+# plugin directory (installed via `omarchy plugin add`), it is in place.
+PLUGIN_DST="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/tasr.panel"
+if [[ -f "$REPO_DIR/manifest.json" ]]; then
+  say "deploying bar plugin (tasr.panel)"
+  if [[ "$REPO_DIR" != "$PLUGIN_DST" ]]; then
+    rm -rf "$PLUGIN_DST"
+    mkdir -p "$PLUGIN_DST"
+    cp -r "$REPO_DIR/manifest.json" "$REPO_DIR/BarWidget.qml" "$REPO_DIR/i18n" "$PLUGIN_DST/"
+  fi
+  if command -v omarchy >/dev/null 2>&1; then
+    omarchy plugin validate "$PLUGIN_DST" >/dev/null 2>&1 \
+      || say "plugin validation reported issues (omarchy plugin validate $PLUGIN_DST)"
+    omarchy bar put tasr.panel --section right >/dev/null 2>&1 || true
+  fi
+fi
+
+# 12. Setup/Remove menu rows (user-level menu extension, hot-reloads) --------
+MENU="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jsonc"
+say "installing menu rows (Setup ▸ Defaults ▸ TinyASR, Remove ▸ Dictation ▸ TinyASR)"
+python3 - "$MENU" <<'PYEOF'
+import sys, os, re
+path = sys.argv[1]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+if not os.path.exists(path) or not os.path.getsize(path):
+    open(path, "w", encoding="utf-8").write("{\n}\n")
+src = open(path, encoding="utf-8").read()
+if "setup.default.dictation.tinyasr" in src:
+    sys.exit(0)
+icon = "\uf36c"  # fallback: md-microphone
+try:
+    default = open("/usr/share/omarchy/default/omarchy/omarchy-menu.jsonc", encoding="utf-8").read()
+    m = re.search(r'"setup\.default\.dictation\.hex": \{"icon":"([^"]*)"', default)
+    if m:
+        icon = m.group(1)
+except OSError:
+    pass
+entries = (
+    '  "setup.default.dictation.tinyasr": {"icon":"%s","label":"TinyASR",'
+    '"checked":"[[ \\"$(omarchy-default-dictation)\\" == \\"tinyasr\\" ]]",'
+    '"action":"omarchy-default-dictation tinyasr"},\n'
+    '  "remove.dictation.tinyasr": {"icon":"%s","label":"TinyASR",'
+    '"when":"[[ -x $HOME/.local/bin/omarchy-remove-dictation-tinyasr ]]",'
+    '"action":"omarchy-launch-floating-terminal-with-presentation omarchy-remove-dictation-tinyasr"}\n'
+) % (icon, icon)
+lines = src.splitlines(keepends=True)
+inserted = False
+for i in range(len(lines) - 1, -1, -1):
+    if lines[i].strip() == "}":
+        lines.insert(i, entries)
+        inserted = True
+        break
+if not inserted:
+    lines = ["{\n", src, entries, "}\n"]
+open(path, "w", encoding="utf-8").write("".join(lines))
+PYEOF
+
+# 13. verify -----------------------------------------------------------------
+say "verifying install"
+"$BIN_DIR/tinyasr-transcribe" --help >/dev/null 2>&1
+printf 'tinyasr-dictate status: '
+"$BIN_DIR/tinyasr-dictate" status
+
+KEY_LINE="${WANT_KEYBIND#true}"; [[ "$WANT_KEYBIND" == true ]] && KEY_LINE="$KEYBIND (bindings.lua)" || KEY_LINE="(disabled)"
+cat <<EOF
+
+$(printf '\033[1;32m✓ installed\033[0m')
+  languages : $(echo "$LANGS" | tr ',' ' ')
+  models    : $MODELS
+  config    : $CFG
+  keybind   : $KEY_LINE
+  test      : see README "Test it without the microphone"
+  dictate   : press ${KEYBIND:-your key} and speak
+EOF
