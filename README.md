@@ -132,7 +132,8 @@ packs = ["en"]        # installed packs
 mic = ""               # PulseWire device name, "" = system default
 paste = true           # false = clipboard only
 threads = 4            # worker threads (0 = single thread, 4 = good default)
-daemon = true          # keep models warm in a resident daemon (~55 MB)
+daemon = true          # keep models warm in a resident daemon (~150 MB total)
+max_seconds = 120      # recording cap in seconds (0 = unlimited)
 notify = true          # desktop notification with the transcript
 cues = true            # start/stop beeps
 ```

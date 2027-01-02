@@ -48,6 +48,23 @@ echo "STUB notify $*" >> "${STUB_LOG:-/dev/null}"
 exit 0
 STUB
 chmod +x "$T/stubs/systemctl" "$T/stubs/omarchy-notification-send"
+# Recorder stubs: the battery must never touch a real microphone.
+#  - default: writes the requested file, dies on SIGTERM (normal recorder)
+#  - PW_STUB_HOSTILE=1: ignores SIGTERM — only SIGKILL ends it (reviewer D)
+cat > "$T/stubs/pw-record" <<'STUB'
+#!/bin/bash
+echo "STUB pw-record $*" >> "${STUB_LOG:-/dev/null}"
+out="${@: -1}"
+printf 'RIFF-stub-recording' > "$out" 2>/dev/null || true
+if [[ -n "${PW_STUB_HOSTILE:-}" ]]; then trap '' TERM; fi
+while true; do sleep 0.05; done
+STUB
+cat > "$T/stubs/pw-play" <<'STUB'
+#!/bin/bash
+echo "STUB pw-play $*" >> "${STUB_LOG:-/dev/null}"
+exit 0
+STUB
+chmod +x "$T/stubs/pw-record" "$T/stubs/pw-play"
 # ---------------------------------------------------------------------------
 ln -s "${CARGO_HOME:-$ORIG_HOME/.cargo}" "$HOME/.cargo"
 # rustup proxies resolve toolchains via $HOME/.rustup — point at the real one
@@ -66,6 +83,10 @@ echo "== baseline install =="
 if ./install.sh >"$T/install1.log" 2>&1; then ok "install exit 0"; else
   bad "install failed"; tail -5 "$T/install1.log"; fi
 grep -q "config packs" "$T/install1.log" && ok "F2: packs write-back ran" || bad "F2: no write-back line"
+vsz=$(du -sk "$T/repo/vendor/tinyasr" 2>/dev/null | cut -f1)
+[[ -n "$vsz" && "$vsz" -lt 200000 ]] \
+  && ok "R2-D: fresh engine checkout ${vsz}K (<200000K)" \
+  || bad "R2-D: vendor is ${vsz:-missing}K — dense checkout"
 
 echo "== F8: packs line with a trailing comment =="
 sed -i 's/^packs = .*/packs = ["de"]  # my languages/' "$XDG_CONFIG_HOME/tinyasr/config.toml"
@@ -204,19 +225,85 @@ else
 fi
 rm -rf "$F1D"
 
-echo "== F9: corrupt model download must abort the install =="
-M="$XDG_DATA_HOME/tinyasr/models"
-mkdir -p "$M"
-rm -f "$M/fr-de.tzf"
-head -c 200 /dev/urandom > "$M/fr-de.tzf.gz"   # corrupt but present: fetch skips it
-if ./install.sh >"$T/i9.log" 2>&1; then
-  bad "F9: install succeeded on a corrupt .gz"
+echo "== A: vendor bytes must equal the pin =="
+if [[ -f "$T/repo/vendor/tinyasr/src/lib.rs" && -d "$T/repo/vendor/tinyasr/.git" ]]; then
+  echo '// tamper' >> "$T/repo/vendor/tinyasr/src/lib.rs"
+  if ./install.sh --rebuild >"$T/ia.log" 2>&1; then
+    grep -q "local modifications" "$T/ia.log" \
+      && ok "A1: dirty vendor auto-restored, then built" \
+      || bad "A1: built without reporting the restore"
+  else
+    grep -q "not clean\|refusing" "$T/ia.log" \
+      && ok "A1: dirty vendor refused" \
+      || bad "A1: wrong failure: $(tail -2 "$T/ia.log")"
+  fi
+  git -C "$T/repo/vendor/tinyasr" status --porcelain --untracked-files=no 2>/dev/null | grep -q . \
+    && bad "A1: tamper still present after install" || ok "A1: worktree clean afterwards"
+  PIN_SHA=$(sed -n 's/^TINYASR_SHA="\([0-9a-f]\{40\}\)"/\1/p' install.sh)
+  rm -rf "$T/repo/vendor/tinyasr/.git"
+  if ./install.sh >"$T/ia2.log" 2>&1; then
+    h=$(git -C "$T/repo/vendor/tinyasr" rev-parse HEAD 2>/dev/null)
+    [[ -n "$h" && "$h" == "$PIN_SHA" ]] \
+      && ok "A2: .git-less vendor refetched by SHA, HEAD verified" \
+      || bad "A2: HEAD=$h want=$PIN_SHA"
+  else
+    bad "A2: install failed after refetch: $(tail -2 "$T/ia2.log")"
+  fi
 else
-  grep -q "decompression failed" "$T/i9.log" \
-    && ok "F9: aborted with a clear message" \
-    || bad "F9: died without the decompression message"
+  bad "A: battery vendor missing — cannot run A tests"
 fi
-rm -f "$M/fr-de.tzf.gz"
+
+echo "== B: model integrity pins (self-healing) =="
+M="$XDG_DATA_HOME/tinyasr/models"
+MANI="$T/repo/config/models.sha256"
+if [[ ! -f "$MANI" ]]; then
+  bad "B: manifest config/models.sha256 missing"
+else
+  # B1: corrupt pre-existing .gz → must be re-challenged, healed, re-pinned
+  head -c 4096 /dev/urandom | gzip > "$M/tinypar.tpar.gz"
+  rm -f "$M/tinypar.tpar"
+  if ./install.sh >"$T/ib1.log" 2>&1; then
+    grep -q "failed its checksum" "$T/ib1.log" \
+      && ok "B1: corrupt existing .gz re-challenged + healed" \
+      || bad "B1: healed silently (no log)"
+    want=$(awk '$2=="tinypar.tpar.gz"{print $1}' "$MANI")
+    got=$(sha256sum "$M/tinypar.tpar.gz" | cut -d' ' -f1)
+    [[ "$got" == "$want" ]] && ok "B1: healed bytes match the pin" || bad "B1: file still corrupt"
+    [[ -f "$M/.ready" ]] && ok "B1: .ready only after verification" || bad "B1: .ready withheld"
+  else
+    bad "B1: install died despite self-heal: $(grep -m1 -E 'checksum|download' "$T/ib1.log" || tail -2 "$T/ib1.log")"
+  fi
+  # B2: corrupt extracted file → regenerated from the verified .gz
+  echo "truncated-garbage" > "$M/tinypar.tpar"
+  if ./install.sh >"$T/ib2.log" 2>&1; then
+    grep -q "failed its checksum" "$T/ib2.log" \
+      && ok "B2: corrupt extracted file regenerated" || bad "B2: no regeneration log"
+    want=$(awk '$2=="tinypar.tpar"{print $1}' "$MANI")
+    got=$(sha256sum "$M/tinypar.tpar" | cut -d' ' -f1)
+    [[ "$got" == "$want" ]] && ok "B2: regenerated bytes match the pin" || bad "B2: file still corrupt"
+  else
+    bad "B2: install died: $(tail -2 "$T/ib2.log")"
+  fi
+  # B3: corrupt .gz AND unreachable CDN → hard abort, nothing claimed ready
+  cat > "$T/stubs/curl" <<'STUB'
+#!/bin/bash
+case "$*" in *huggingface*) echo "curl: simulated network failure" >&2; exit 22 ;; esac
+exec /usr/bin/curl "$@"
+STUB
+  chmod +x "$T/stubs/curl"
+  head -c 2048 /dev/urandom | gzip > "$M/tinypar.tpar.gz"
+  rm -f "$M/tinypar.tpar" "$M/.ready"
+  if ./install.sh >"$T/ib3.log" 2>&1; then
+    bad "B3: install succeeded with a corrupt model and no CDN"
+  else
+    grep -q "download failed or oversized\|checksum mismatch" "$T/ib3.log" \
+      && ok "B3: refuses unverifiable bytes (clear error)" \
+      || bad "B3: unclear failure: $(tail -2 "$T/ib3.log")"
+    [[ ! -f "$M/.ready" ]] && ok "B3: .ready withheld on failure" \
+      || bad "B3: .ready written despite failure"
+  fi
+  rm -f "$T/stubs/curl" "$M/tinypar.tpar.gz"
+fi
 
 echo "== F17: stale recorder PID reused by another process =="
 echo 1 > "$XDG_DATA_HOME/tinyasr/recorder.pid"   # PID 1 is alive but is not pw-record
@@ -234,11 +321,82 @@ else
   bad "F19: rc=$rc, output: $err"
 fi
 
+echo "== C: speech data is owner-only (umask 077 + tightening) =="
+share="$XDG_DATA_HOME/tinyasr"
+# B3 deliberately left the model state unpinned/absent (that's its assertion);
+# restore a healthy install first so this section measures modes, not B3's wake.
+./install.sh >"$T/ic-restore.log" 2>&1 || bad "C: restore install failed"
+tinyasr-dictate start >/dev/null 2>&1 && ok "C: recording started (stub mic)" || bad "C: start failed"
+sleep 0.3
+tinyasr-dictate stop >/dev/null 2>&1 || true    # stub wav → engine error path; nothing typed
+m=$(stat -c %a "$share" 2>/dev/null || echo missing)
+[[ "$m" == "700" ]] && ok "C: share dir 700" || bad "C: share dir=$m"
+for f in state.json recording.wav; do
+  fm=$(stat -c %a "$share/$f" 2>/dev/null || echo missing)
+  [[ "$fm" == "600" ]] && ok "C: $f 600" || bad "C: $f=$fm"
+done
+cm=$(stat -c %a "$XDG_CONFIG_HOME/tinyasr/config.toml" 2>/dev/null || echo missing)
+[[ "$cm" == "600" ]] && ok "C: config.toml 600" || bad "C: config.toml=$cm"
+if [[ -e "$share/history.log" ]]; then
+  hm=$(stat -c %a "$share/history.log")
+  [[ "$hm" == "600" ]] && ok "C: history.log 600" || bad "C: history.log=$hm"
+else
+  ok "C: history.log not created yet (no successful transcription)"
+fi
+# upgrade path: loosen files behind, run the tools, perms must come back
+chmod 644 "$XDG_CONFIG_HOME/tinyasr/config.toml" "$share/state.json" 2>/dev/null || true
+./install.sh >"$T/ic.log" 2>&1
+tinyasr-dictate refresh >/dev/null 2>&1 || true
+c2=$(stat -c %a "$XDG_CONFIG_HOME/tinyasr/config.toml" 2>/dev/null)
+s2=$(stat -c %a "$share/state.json" 2>/dev/null)
+[[ "$c2" == "600" && "$s2" == "600" ]] \
+  && ok "C: pre-existing loose files re-tightened ($c2/$s2)" \
+  || bad "C: no tightening (config=$c2 state=$s2)"
+
+echo "== D: idle is claimed only after the recorder is provably gone =="
+PW_STUB_HOSTILE=1 tinyasr-dictate start >/dev/null 2>&1 || bad "D: start failed"
+sleep 0.3
+pgrep -f "stubs/pw-record" >/dev/null || bad "D: hostile recorder not running"
+tinyasr-dictate stop >/dev/null 2>&1 || true   # must TERM → poll → KILL → confirm
+jq -e '.phase == "idle"' "$share/state.json" >/dev/null 2>&1 \
+  && ok "D: state.json says idle" || bad "D: state never went idle"
+if pgrep -f "stubs/pw-record" >/dev/null 2>&1; then
+  bad "D: IDLE WHILE THE RECORDER IS STILL ALIVE (finding reproduced)"
+  pkill -9 -f "stubs/pw-record" || true
+else
+  ok "D: idle ⇒ recorder dead (KILL escalation + confirmation)"
+fi
+
+echo "== D2: max_seconds watchdog ends an abandoned recording =="
+sed -i 's/^max_seconds = .*/max_seconds = 1/' "$XDG_CONFIG_HOME/tinyasr/config.toml"
+tinyasr-dictate start >/dev/null 2>&1 || bad "D2: start failed"
+sleep 1.7
+if pgrep -f "stubs/pw-record" >/dev/null 2>&1; then
+  bad "D2: recording still running after the cap"
+  pkill -9 -f "stubs/pw-record" || true
+else
+  ok "D2: watchdog terminated the recording at 1s"
+fi
+rm -f "$share/recorder.pid" "$share/state" "$share/recording.wav"
+sed -i 's/^max_seconds = .*/max_seconds = 120/' "$XDG_CONFIG_HOME/tinyasr/config.toml"
+
 echo "== shell IPC isolation =="
 if [[ -s "$T/stubs/omarchy-shell.log" ]]; then
   ok "all shell IPC hit the stub ($(wc -l < "$T/stubs/omarchy-shell.log") calls) — live shell untouched"
 else
   ok "no shell IPC occurred this run"
+fi
+
+echo "== teardown: no stray sandbox recorders or daemons =="
+tinyasr-dictate daemon-stop >/dev/null 2>&1 || true
+sleep 0.3
+strays=$(( pgrep -f "$T/stubs/pw-record" 2>/dev/null; pgrep -f "$T/home/.local/share/tinyasr/serve" 2>/dev/null ) | sort -u)
+if [[ -n "${strays// /}" ]]; then
+  bad "teardown: stray pids: $strays"
+  pkill -9 -f "$T/stubs/pw-record" 2>/dev/null || true
+  pkill -9 -f "$T/home/.local/share/tinyasr/serve" 2>/dev/null || true
+else
+  ok "teardown: no recorders/daemons left (dormant watchdogs self-neutralize)"
 fi
 
 echo

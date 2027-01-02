@@ -24,6 +24,11 @@ threads = 4
 # ~150 MB with en+sk+tinylid, as measured). false = cold CLI path.
 daemon = true
 
+# Hard cap on a single recording, seconds (0 = unlimited). A stuck toggle
+# cannot keep the microphone open longer than this; the widget then reports
+# the recording as finished.
+max_seconds = 120
+
 # Bias decoding toward your personal vocabulary: comma-separated words,
 # names or terms you dictate often. The decoder prefers them when the audio
 # is close — it never forces them. Keep the list short/specific.

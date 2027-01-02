@@ -87,45 +87,56 @@ fi
 export PATH="$HOME/.cargo/bin:$PATH"
 command -v cargo >/dev/null 2>&1 || die "cargo not on PATH after install"
 
-# 3. engine source (sparse: only src/include/root files — ~MB, not GB; the
-#    upstream repo checks 1.3 GB of model files into git, but models come
-#    from HuggingFace below, so a full clone is pure waste) -----------------
-# Pinned upstream commit — security baseline: the full 40-character SHA is
-# required BEFORE anything is fetched, the tree is checked out DETACHED, and
-# HEAD is asserted before cargo ever runs. To update the engine: bump this
-# SHA, then ./install.sh --rebuild.
+# 3. engine source — installer-owned, source-only, byte-pinned ---------------
+# The full 40-character SHA is required BEFORE anything is fetched; sparse is
+# enabled BEFORE the first checkout (never materializes upstream's 1.3 GB of
+# model files — R2-D); the tree is checked out detached; and both HEAD and the
+# working tree cargo compiles are proven equal to the pin (A). To update the
+# engine: bump TINYASR_SHA, then ./install.sh --rebuild.
 TINYASR_SHA="c2e03f26442ab2e4b9e14c3919a85eede2f86d84"
 [[ "$TINYASR_SHA" =~ ^[0-9a-f]{40}$ ]] \
   || die "TINYASR_SHA must be the full 40-character commit SHA"
 
-fetch_pinned() { # fetch ONLY the pinned commit into an existing git dir
+fetch_pinned() { # fetch ONLY the pinned commit; sparse is already active so
+                 # checkout materializes just src/include/root blobs
   git -C "$1" fetch -q --filter=blob:none --depth 1 origin "$TINYASR_SHA" \
     || die "cannot fetch pinned engine commit $TINYASR_SHA (network? upstream rewrote history? bump TINYASR_SHA)"
-  git -C "$1" checkout -q --detach FETCH_HEAD \
+  git -C "$1" checkout -q --force --detach FETCH_HEAD \
     || die "cannot check out pinned engine commit $TINYASR_SHA"
 }
 
-if [[ ! -f "$VENDOR/Cargo.toml" ]]; then
-  rm -rf "$VENDOR"   # interrupted clone or broken tree (F22)
-  say "fetching tinyasr source @ ${TINYASR_SHA:0:7} (exact commit, sparse, few MB)"
+# Refetch whenever the tree is unverifiable: missing pieces (A2), or a dense
+# checkout that still carries upstream's model files (R2-D). vendor/ is
+# installer-owned and source-only by contract — models come from HuggingFace.
+if [[ ! -f "$VENDOR/Cargo.toml" || ! -d "$VENDOR/.git" || -d "$VENDOR/models" ]]; then
+  rm -rf "$VENDOR"
+  say "fetching tinyasr source @ ${TINYASR_SHA:0:7} (exact commit, sparse)"
   mkdir -p "$VENDOR"
   git -C "$VENDOR" init -q
   git -C "$VENDOR" remote add origin https://github.com/dkaraush/tinyasr
+  git -C "$VENDOR" sparse-checkout set --cone src include   # BEFORE first checkout
   fetch_pinned "$VENDOR"
-  git -C "$VENDOR" sparse-checkout set --cone src include
 fi
 
-# Enforce the pin on every run (covers pre-pin installs too), detached
-if [[ -f "$VENDOR/Cargo.toml" && -d "$VENDOR/.git" ]]; then
-  current_sha="$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null || true)"
-  if [[ -n "$current_sha" && "$current_sha" != "$TINYASR_SHA" ]]; then
-    say "pinning engine to ${TINYASR_SHA:0:7} (detached)"
-    fetch_pinned "$VENDOR"
-  fi
-  verified="$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null || true)"
-  [[ "$verified" == "$TINYASR_SHA" ]] \
-    || die "engine HEAD ($verified) is not the pinned commit ($TINYASR_SHA) — refusing to build"
+# Enforce the pin on every run
+current_sha="$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null || true)"
+if [[ -n "$current_sha" && "$current_sha" != "$TINYASR_SHA" ]]; then
+  say "pinning engine to ${TINYASR_SHA:0:7} (detached)"
+  fetch_pinned "$VENDOR"
 fi
+
+# The bytes cargo compiles must equal the pin too: local modifications in this
+# installer-owned checkout are discarded, then cleanliness is proven (A1).
+if [[ -n "$(git -C "$VENDOR" status --porcelain --untracked-files=no 2>/dev/null)" ]]; then
+  say "vendor has local modifications — discarding (installer-owned checkout)"
+  git -C "$VENDOR" checkout -q --force --detach "$TINYASR_SHA" \
+    || die "cannot restore the pinned engine working tree"
+fi
+verified="$(git -C "$VENDOR" rev-parse HEAD 2>/dev/null || true)"
+[[ "$verified" == "$TINYASR_SHA" ]] \
+  || die "engine HEAD ($verified) is not the pinned commit ($TINYASR_SHA) — refusing to build"
+[[ -z "$(git -C "$VENDOR" status --porcelain --untracked-files=no 2>/dev/null)" ]] \
+  || die "engine working tree is not clean at the pinned commit — refusing to build"
 
 # 4. build static library ----------------------------------------------------
 if [[ ! -f "$VENDOR/target/release/libtinyasr.a" || "$REBUILD" == true ]]; then
@@ -143,9 +154,9 @@ chmod +x "$BIN_DIR/tinyasr-transcribe"
 # 6. scripts + Omarchy integration -------------------------------------------
 say "installing scripts to $BIN_DIR"
 install -m755 "$REPO_DIR/scripts/tinyasr-dictate" "$BIN_DIR/tinyasr-dictate"
-for f in omarchy-dictation-tasr omarchy-install-dictation-tasr omarchy-remove-dictation-tasr; do
-  if [[ -f "$REPO_DIR/scripts/$f" ]]; then
-    install -m755 "$REPO_DIR/scripts/$f" "$BIN_DIR/$f"
+for sf in omarchy-dictation-tasr omarchy-install-dictation-tasr omarchy-remove-dictation-tasr; do
+  if [[ -f "$REPO_DIR/scripts/$sf" ]]; then
+    install -m755 "$REPO_DIR/scripts/$sf" "$BIN_DIR/$sf"
   fi
 done
 # pre-rename leftovers (the backend used to be called tinyasr)
@@ -158,14 +169,15 @@ ln -sf tinyasr-transcribe "$BIN_DIR/tasr"
 ln -sf tinyasr-transcribe "$BIN_DIR/tinyasr"
 
 # 7. config ------------------------------------------------------------------
-mkdir -p "$CFG_DIR"
+# owner-only: config + vocabulary are as sensitive as the transcripts (C)
+install -d -m700 "$CFG_DIR" 2>/dev/null || { mkdir -p "$CFG_DIR"; chmod 700 "$CFG_DIR"; }
 printf '%s\n' "$REPO_DIR" > "$CFG_DIR/install-path"   # how omarchy-install-dictation-tasr finds us
 if [[ ! -f "$CFG" ]]; then
   say "writing default config to $CFG"
-  cp "$REPO_DIR/config/config.toml" "$CFG"
+  install -m600 "$REPO_DIR/config/config.toml" "$CFG"
 fi
 if [[ ! -f "$CFG_DIR/vocab.txt" && -f "$REPO_DIR/config/vocab.txt" ]]; then
-  cp "$REPO_DIR/config/vocab.txt" "$CFG_DIR/vocab.txt"
+  install -m600 "$REPO_DIR/config/vocab.txt" "$CFG_DIR/vocab.txt"
 fi
 
 # 8. language resolution ------------------------------------------------------
@@ -180,7 +192,7 @@ if [[ -z "$LANGS" ]]; then
 fi
 
 # 9. models: download + decompress -------------------------------------------
-mkdir -p "$MODELS"
+install -d -m700 "$MODELS" 2>/dev/null || { mkdir -p "$MODELS"; chmod 700 "$MODELS"; }
 declare -A NEED=()
 declare -A SEEN=()
 CODES=()
@@ -219,11 +231,39 @@ for lang in "${_langs[@]}"; do
 done
 ((${#NEED[@]} > 0)) || die "no languages resolved from: $LANGS"
 
-fetch() { # fetch <file>
-  local f="$1"
-  [[ -f "$MODELS/$f" ]] && return 0
+MODELS_MANIFEST="$REPO_DIR/config/models.sha256"
+[[ -f "$MODELS_MANIFEST" ]] \
+  || die "missing model checksum manifest: $MODELS_MANIFEST"
+
+manifest_hash() { # manifest_hash <file> → sha256 from the committed pin ('' = unpinned)
+  awk -v f="$1" '$2 == f { print $1 }' "$MODELS_MANIFEST"
+}
+
+fetch() { # fetch <file> — pinned, bounded; existing bytes are re-challenged too
+  # NOTE: declarations are split on purpose — bash expands every word of a
+  # command BEFORE `local` executes, so `local f="$1" out="$MODELS/$f"` would
+  # build `out` from whatever GLOBAL f happens to be (proven leak, 2027-01-02).
+  local f out want got
+  f="$1"
+  out="$MODELS/$f"
+  want="$(manifest_hash "$f")"
+  [[ -n "$want" ]] || die "no pinned checksum for $f — update config/models.sha256 (see HowToAddLanguage.md)"
+  if [[ -f "$out" ]]; then
+    got="$(sha256sum "$out" | cut -d' ' -f1)"
+    if [[ "$got" == "$want" ]]; then return 0; fi
+    say "existing $f failed its checksum — re-downloading"
+    rm -f "$out"
+  fi
   say "downloading $f"
-  curl -fsSL --retry 3 -o "$MODELS/$f.part" "$HF/$f" && mv "$MODELS/$f.part" "$MODELS/$f"
+  curl -fsSL --retry 3 --max-time 600 --max-filesize 262144000 \
+    -o "$out.part" "$HF/$f" || { rm -f "$out.part"; die "download failed or oversized: $f"; }
+  got="$(sha256sum "$out.part" | cut -d' ' -f1)"
+  if [[ "$got" != "$want" ]]; then
+    rm -f "$out.part"
+    die "checksum mismatch for $f (got ${got:0:12}…) — refusing to install it"
+  fi
+  gzip -t "$out.part" 2>/dev/null || { rm -f "$out.part"; die "$f is not valid gzip"; }
+  mv "$out.part" "$out"
 }
 
 for stem in "${!NEED[@]}"; do fetch "$stem.tzf.gz"; done
@@ -231,18 +271,46 @@ fetch silero_vad.onnx.gz
 fetch tinylid.bin.gz
 fetch tinypar.tpar.gz
 
+# Extraction: bounded (zip-bomb guard), and extracted files are verified against
+# the manifest too — a corrupt/truncated existing file is regenerated from its
+# verified .gz instead of being trusted forever (reviewer finding B).
 for g in "$MODELS"/*.gz; do
   out="${g%.gz}"
+  base="$(basename "$g")"
+  outh="$(manifest_hash "$(basename "$out")")"
+  if [[ -f "$out" && -n "$outh" ]] \
+     && [[ "$(sha256sum "$out" | cut -d' ' -f1)" == "$outh" ]]; then
+    continue   # both sides verified
+  fi
+  if [[ -f "$out" && -n "$outh" ]]; then
+    say "extracted $(basename "$out") failed its checksum — regenerating"
+    rm -f "$out"
+  fi
   if [[ ! -f "$out" ]]; then
     say "decompressing $(basename "$out")"
-    if ! gunzip -c "$g" > "$out.tmp" || [[ ! -s "$out.tmp" ]]; then
+    gzsize=$(stat -c%s "$g")
+    [[ "$gzsize" -le 268435456 ]] || die "suspiciously large archive: $base"
+    maxout=$(( gzsize > 4194304 ? gzsize * 64 : 268435456 ))   # ratio ≤64×, hard cap 256 MB
+    if ! gunzip -c "$g" > "$out.tmp"; then
       rm -f "$out.tmp"
-      die "decompression failed for $(basename "$g") — delete it and re-run to re-download"
+      die "decompression failed for $base — delete it and re-run to re-download"
+    fi
+    [[ -s "$out.tmp" && $(stat -c%s "$out.tmp") -le $maxout ]] \
+      || { rm -f "$out.tmp"; die "implausible extracted size for $base"; }
+    if [[ -n "$outh" ]]; then
+      got="$(sha256sum "$out.tmp" | cut -d' ' -f1)"
+      [[ "$got" == "$outh" ]] \
+        || { rm -f "$out.tmp"; die "extracted checksum mismatch for $(basename "$out")"; }
     fi
     mv "$out.tmp" "$out"
   fi
 done
 touch "$MODELS/.ready"
+
+# Upgrade path: tighten anything an earlier, looser run left behind — speech
+# data (models, config, vocab, install-path) is owner-only (reviewer C)
+find "$MODELS" "$CFG_DIR" -type f -exec chmod u=rw,go= {} + 2>/dev/null || true
+find "$MODELS" "$CFG_DIR" -type d -exec chmod u=rwx,go= {} + 2>/dev/null || true
 
 # keep config's `packs` in sync with what is actually on disk — the popup's
 # language segment and the daemon preload both read it (F2)

@@ -9,6 +9,10 @@
 #   tinyasr-dictate daemon-stop   stop the warm model daemon
 set -euo pipefail
 
+# Speech data is owner-only: recordings, transcripts, state and cues all get
+# 600/700 regardless of the caller's umask (reviewer finding C).
+umask 077
+
 CFG="${XDG_CONFIG_HOME:-$HOME/.config}/tinyasr/config.toml"
 SHARE="${XDG_DATA_HOME:-$HOME/.local/share}/tinyasr"
 MODELS="$SHARE/models"
@@ -21,6 +25,11 @@ SPID="$SHARE/serve.pid"
 SLOG="$SHARE/serve.log"
 
 mkdir -p "$SHARE"
+chmod 700 "$SHARE" 2>/dev/null || true
+# one-time tightening for pre-existing installs (metadata-only, cheap: the
+# models dir is flat; reviewer finding C — existing perms were never fixed)
+find "$SHARE" -mindepth 1 -type f -exec chmod u=rw,go= {} + 2>/dev/null || true
+find "$SHARE" -mindepth 1 -type d -exec chmod u=rwx,go= {} + 2>/dev/null || true
 
 # One dictation at a time: Alt+X bypasses omarchy-dictation's flock, so we
 # take our own (background children close fd 9 so they don't hold it).
@@ -154,11 +163,26 @@ start() {
   local args=(--rate=16000 --channels=1 --format=s16 --container=wav)
   [[ -n "$mic" ]] && args+=(--target "$mic")
   rm -f "$REC"
+  local rpid
   # stdout/stderr AND fd9 detached: captured output must not hang on the
   # recorder (F5), and the recorder must not hold our lock (F17)
   pw-record "${args[@]}" "$REC" >/dev/null 2>&1 9>&- &
-  echo $! > "$PIDF"
+  rpid=$!
+  echo "$rpid" > "$PIDF"
   date +%s > "$STATEF"
+  # Hard cap: an abandoned recording can never keep the microphone open
+  # forever (reviewer finding D). The watchdog re-checks that THIS pid is
+  # still the recorded pw-record before signalling (no PID-reuse hazard).
+  local max
+  max="$(cfg max_seconds 120)"
+  if [[ "$max" =~ ^[1-9][0-9]*$ ]]; then
+    ( sleep "$max"
+      if [[ -f "$PIDF" && "$(cat "$PIDF" 2>/dev/null)" == "$rpid" ]] \
+         && tr '\0' ' ' < "/proc/$rpid/cmdline" 2>/dev/null | grep -q "pw-record"; then
+        kill -TERM "$rpid" 2>/dev/null || true
+      fi
+    ) >/dev/null 2>&1 9>&- &
+  fi
   cue start
   spawn_daemon || true   # warm the models while the user is still speaking
   write_state recording || true
@@ -176,7 +200,17 @@ finish() { # finish <transcribe|cancel>
   kill -TERM "$pid" 2>/dev/null || true
   # the recorder may belong to an earlier invocation — poll until it exits
   for _ in $(seq 1 40); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
-  rm -f "$PIDF"
+  if kill -0 "$pid" 2>/dev/null; then      # escalate instead of hoping (D)
+    kill -KILL "$pid" 2>/dev/null || true
+    for _ in $(seq 1 20); do kill -0 "$pid" 2>/dev/null || break; sleep 0.05; done
+  fi
+  if kill -0 "$pid" 2>/dev/null; then      # provably still capturing → the
+    cue err                                 # recording dot must stay ON
+    printf '{"phase":"recording","error":%s}\n' \
+      "$(jq -Rn --arg e "recorder did not stop (pid $pid)" '$e')"
+    exit 1                                  # PIDF + state.json stay "recording"
+  fi
+  rm -f "$PIDF"                             # ← only now is idle truthful
   local started; started="$(cat "$STATEF" 2>/dev/null || echo 0)"; rm -f "$STATEF"
   local secs=$(( $(date +%s) - started ))
   write_state idle || true   # microphone closed — the panel can drop the dot now
